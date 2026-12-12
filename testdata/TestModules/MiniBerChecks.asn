@@ -1,0 +1,32 @@
+-- Test module of MiniBer (MIT license, like the rest of the repository): cases for the generated
+-- classes that the RFC modules do not have. See HardeningTests.cs.
+MiniBerChecks DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+    Small ::= SEQUENCE { n INTEGER (1..1000), level Level, wide INTEGER (0..maxWide) }
+    Level ::= ENUMERATED { low(0), high(1) }
+    Grade ::= ENUMERATED { a(0), b(1), ... }
+    Pick ::= CHOICE { none NULL, some INTEGER }
+    Measure ::= SEQUENCE { weight REAL, tolerance REAL OPTIONAL }
+    Basket ::= SEQUENCE { items SEQUENCE OF INTEGER, notes SEQUENCE OF UTF8String OPTIONAL }
+    maxWide INTEGER ::= 5000000000
+    -- Classes, objects and object sets are read and give no code: nothing is generated for them,
+    -- and nothing is reported.
+    OPTION ::= CLASS { &id INTEGER UNIQUE, &Type OPTIONAL } WITH SYNTAX { ID &id [TYPE &Type] }
+    option-level OPTION ::= { ID 1 TYPE Level }
+    option-plain OPTION ::= { ID 2 }
+    Options OPTION ::= { option-level | option-plain, ... }
+    -- A parameterized type gives a class for each way it is used.
+    Pair{T} ::= SEQUENCE { first T, second T }
+    Holder ::= SEQUENCE { id INTEGER, pair Pair{BOOLEAN}, same Pair{BOOLEAN} OPTIONAL, other Pair{UTF8String} OPTIONAL }
+    Chain{T} ::= SEQUENCE { head T, tail Chain{T} OPTIONAL }
+    Numbers ::= Chain{INTEGER (0..100)}
+    Limited{INTEGER:max} ::= INTEGER (0..max)
+    Capped ::= SEQUENCE { value Limited{1000}, values SEQUENCE OF Limited{1000} }
+    OneOf{INTEGER:Values} ::= INTEGER (Values)
+    UpTo{INTEGER:max} INTEGER ::= { 1..max }
+    TYPED{T} ::= CLASS { &id INTEGER UNIQUE, &value T }
+    Picked ::= SEQUENCE { one OneOf{{1 | 2 | 3}}, few UpTo{5}, flag TYPED{BOOLEAN}.&value }
+    Selected ::= SEQUENCE { count some < Pick, same some < Pick OPTIONAL }
+    -- Fields of a class as types: the type of the field (a long), and an open type (a Node).
+    Choice ::= SEQUENCE { id OPTION.&id({Options}), value OPTION.&Type({Options}{@id}) OPTIONAL }
+    Boxed ::= SEQUENCE { level OCTET STRING (CONTAINING Level) }
+END

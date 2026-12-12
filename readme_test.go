@@ -2,6 +2,7 @@ package miniber
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -31,5 +32,48 @@ func TestReadmeExamples(t *testing.T) {
 	}
 	if _, err := (Decoder{MaxDepth: 16, MaxNodes: 10_000}).Decode(data); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestReadmeSchemaExample(t *testing.T) {
+	schema, err := ParseSchema(`
+    Shop DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        Order ::= SEQUENCE {
+            number   INTEGER (1..MAX),
+            customer UTF8String,
+            paid     BOOLEAN DEFAULT FALSE,
+            items    SEQUENCE OF Item
+        }
+        Item ::= SEQUENCE { name UTF8String, quantity INTEGER DEFAULT 1 }
+    END`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := schema.Encode("Order", map[string]any{
+		"number":   7,
+		"customer": "Ada",
+		"items":    []any{map[string]any{"name": "pen", "quantity": 3}},
+	}, DER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	order, err := schema.Decode(data, "Order", RequireDER|CheckConstraints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	number, err := order.Field("number").Int64()
+	name, err2 := order.Field("items").Items()[0].Field("name").Text()
+	if number != 7 || name != "pen" || err != nil || err2 != nil || !order.Field("paid").IsDefault() {
+		t.Error(number, name, err, err2)
+	}
+	if got := fmt.Sprint(order); !strings.Contains(got, `customer "Ada"`) || !strings.Contains(got, "paid FALSE") {
+		t.Errorf("got %s", got)
+	}
+	if _, err := schema.Encode("Order", map[string]any{"number": 0, "customer": "Ada", "items": []any{}}, DER); err != nil {
+		t.Error(err)
+	}
+	order2, _ := schema.Type("Order")
+	if _, err := (SchemaEncoder{Schema: schema, CheckConstraints: true}).Encode(order2, map[string]any{"number": 0, "customer": "Ada", "items": []any{}}); err == nil {
+		t.Error("the constraint was not checked")
 	}
 }

@@ -1,0 +1,455 @@
+package miniber
+
+// testdata/SchemaVectors.txt holds ASN.1 modules to read and data to decode with them, each
+// followed by what the MiniBer library for .NET makes of it: types, values, classes, objects,
+// decoded values, encodings, errors. Here the same is made of them with this library and compared,
+// line by line: the libraries are proven to behave the same.
+//
+// The file also holds the values as JSON and as XML, and the cases that read those: they are not
+// compared yet.
+
+import (
+	"bytes"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+)
+
+func TestSchemaVectors(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("testdata", "SchemaVectors.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.TrimRight(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
+	lines := strings.Split(text, "\n")
+	cases, compared := 0, 0
+	var schema *Schema
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if !strings.HasPrefix(line, "> ") {
+			continue
+		}
+		var actual []string
+		start := i
+		isValue := false
+		switch {
+		case strings.HasPrefix(line, "> schema "):
+			schema, actual = schemaCase(func() ([]string, error) { return sources(line[9:]) })
+		case line == "> text":
+			var module strings.Builder
+			for ; i+1 < len(lines) && strings.HasPrefix(lines[i+1], "|"); i++ {
+				module.WriteString(strings.TrimPrefix(strings.TrimPrefix(lines[i+1], "|"), " "))
+				module.WriteString("\n")
+			}
+			schema, actual = schemaCase(func() ([]string, error) { return []string{module.String()}, nil })
+		case strings.HasPrefix(line, "> decode "), strings.HasPrefix(line, "> file "):
+			parts := strings.Split(line, " ")
+			var data []byte
+			if parts[1] == "file" {
+				if data, err = os.ReadFile(filepath.Join("testdata", parts[4])); err != nil {
+					t.Fatal(err)
+				}
+			} else if data, err = hex.DecodeString(strings.Join(parts[4:], "")); err != nil {
+				t.Fatalf("line %d: %v", i+1, err)
+			}
+			actual = decodeSchemaCase(schema, vectorOptions(parts[2]), parts[3], data)
+			isValue = true
+		default:
+			continue // JSON and XML
+		}
+		cases++
+		// What the file expects of the case: the lines up to the next case or comment; of a
+		// value, those before its JSON.
+		var expected []string
+		for k := i + 1; k < len(lines) && !strings.HasPrefix(lines[k], "> ") && !strings.HasPrefix(lines[k], "#"); k++ {
+			if isValue && strings.HasPrefix(lines[k], "json: ") {
+				break
+			}
+			expected = append(expected, lines[k])
+		}
+		for k := 0; k < len(expected) || k < len(actual); k++ {
+			var want, got string
+			if k < len(expected) {
+				want = expected[k]
+			} else {
+				want = "(nothing)"
+			}
+			if k < len(actual) {
+				got = actual[k]
+			} else {
+				got = "(nothing)"
+			}
+			compared++
+			if want != got {
+				t.Fatalf("line %d, case %q (line %d):\n got: %s\nwant: %s", i+2+k, lines[start], start+1, got, want)
+			}
+		}
+	}
+	if cases < 200 {
+		t.Fatalf("only %d cases were read", cases)
+	}
+	t.Logf("%d cases, %d lines compared", cases, compared)
+}
+
+// sources gives the texts of files and folders of modules, relative to testdata; a folder stands
+// for its .asn files.
+func sources(names string) ([]string, error) {
+	var texts []string
+	for _, name := range strings.Split(names, " ") {
+		path := filepath.Join("testdata", filepath.FromSlash(name))
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, err
+		}
+		files := []string{path}
+		if info.IsDir() {
+			entries, err := os.ReadDir(path)
+			if err != nil {
+				return nil, err
+			}
+			files = nil
+			for _, entry := range entries {
+				if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".asn") {
+					files = append(files, filepath.Join(path, entry.Name()))
+				}
+			}
+			sort.Strings(files)
+		}
+		for _, file := range files {
+			content, err := os.ReadFile(file)
+			if err != nil {
+				return nil, err
+			}
+			texts = append(texts, string(content))
+		}
+	}
+	return texts, nil
+}
+
+func schemaCase(texts func() ([]string, error)) (*Schema, []string) {
+	given, err := texts()
+	if err != nil {
+		return nil, []string{"error reading the modules: " + err.Error()}
+	}
+	schema, err := ParseSchema(given...)
+	if err != nil {
+		return nil, []string{"error: " + err.Error()}
+	}
+	diagnostics := schema.Diagnostics()
+	output := []string{fmt.Sprintf("diagnostics: %d", len(diagnostics))}
+	for _, d := range diagnostics {
+		output = append(output, "  "+d.String())
+	}
+	for _, module := range schema.Modules() {
+		output = dumpModule(module, output)
+	}
+	return schema, output
+}
+
+func decodeSchemaCase(schema *Schema, options DecodeOptions, typeName string, data []byte) []string {
+	if schema == nil {
+		return []string{"error: no schema"}
+	}
+	element, err := schema.Decode(data, typeName, options)
+	if err != nil {
+		if isParseError(err) {
+			return []string{"error: " + err.Error()}
+		}
+		var value *ValueError
+		if errors.As(err, &value) {
+			return []string{"error: no such type"}
+		}
+		return []string{"error of another kind: " + err.Error()}
+	}
+	return written(schema, element, nil)
+}
+
+// written gives the value in ASN.1 notation, what the notation doesn't show, and the encodings.
+func written(schema *Schema, element *Element, output []string) []string {
+	for _, line := range strings.Split(strings.ReplaceAll(element.String(), "\r\n", "\n"), "\n") {
+		output = append(output, "  "+line)
+	}
+	output = details(element, element.Name(), 0, output)
+	for _, rules := range []EncodingRules{DER, BER} {
+		name := strings.ToLower(rules.String())
+		encoded, err := schema.EncodeElement(element, rules)
+		if err != nil {
+			output = append(output, name+": error")
+		} else {
+			output = append(output, name+": "+strings.ToUpper(hex.EncodeToString(encoded)))
+		}
+	}
+	return output
+}
+
+// details gives what String doesn't show: named bits, DEFAULT values, unknown extensions.
+func details(element *Element, path string, depth int, output []string) []string {
+	if depth > 40 {
+		return output
+	}
+	if len(element.NamedBits()) > 0 {
+		output = append(output, fmt.Sprintf("bits %s: %s", path, strings.Join(element.NamedBits(), " ")))
+	}
+	if element.IsDefault() {
+		output = append(output, "default "+path)
+	}
+	if unknown := element.UnknownExtensions(); len(unknown) > 0 {
+		tags := make([]string, len(unknown))
+		for i, n := range unknown {
+			tags[i] = n.Tag().String()
+		}
+		output = append(output, fmt.Sprintf("unknown %s: %s", path, strings.Join(tags, " ")))
+	}
+	for _, field := range element.Fields() {
+		output = details(field, path+"."+field.Name(), depth+1, output)
+	}
+	for i, item := range element.Items() {
+		output = details(item, fmt.Sprintf("%s[%d]", path, i), depth+1, output)
+	}
+	if chosen := element.Chosen(); chosen != nil {
+		output = details(chosen, path+"."+chosen.Name(), depth+1, output)
+	}
+	if defined := element.DefinedValue(); defined != nil {
+		output = details(defined, path+"!", depth+1, output)
+	}
+	return output
+}
+
+// ---------------------------------------------------------------
+// What is written of a schema.
+// ---------------------------------------------------------------
+
+func orDash(text string) string {
+	if text == "" {
+		return "-"
+	}
+	return text
+}
+
+func flag(value bool) string {
+	if value {
+		return "yes"
+	}
+	return "no"
+}
+
+// sorted gives the names of a table, in order: a name can stand for something that has another
+// name (a class that is another class).
+func sorted(names []string) []string {
+	result := append([]string(nil), names...)
+	sort.Strings(result)
+	return result
+}
+
+func dumpModule(module *Module, output []string) []string {
+	output = append(output, fmt.Sprintf("module %s oid=%s tags=%v extensible=%s",
+		module.Name, orDash(module.ObjectIdentifier), module.TagDefault, flag(module.ExtensibilityImplied)))
+	for _, name := range sorted(module.imports.keys) {
+		from, _ := module.ImportedFrom(name)
+		output = append(output, fmt.Sprintf("  import %s from %s", name, from))
+	}
+	for _, name := range sorted(module.types.keys) {
+		t := module.types.at(name)
+		output = append(output, fmt.Sprintf("  type %s ::= %s", name, describeType(t)))
+		output = inside(t, 2, output)
+	}
+	for _, name := range sorted(module.values.keys) {
+		value := module.values.at(name)
+		number := "-"
+		if value.Value.Number != nil {
+			number = value.Value.Number.String()
+		}
+		output = append(output, fmt.Sprintf("  value %v | %v number=%s oid=%s elements=%d",
+			value, value.Value.Kind, number, orDash(value.Value.ObjectIdentifier), len(value.Value.Elements)))
+	}
+	for _, name := range sorted(module.classes.keys) {
+		c := module.classes.at(name)
+		output = append(output, fmt.Sprintf("  class %s ::= %v", name, c))
+		for _, field := range c.Fields {
+			fieldType := "-"
+			if field.Type != nil {
+				fieldType = field.Type.String()
+			}
+			output = append(output, fmt.Sprintf("    %v | %v unique=%s optional=%s default=%s type=%s typeField=%s class=%s",
+				field, field.Kind, flag(field.IsUnique), flag(field.IsOptional), flag(field.HasDefault), fieldType,
+				orDash(field.TypeField), orDash(field.ClassName)))
+		}
+		if c.Syntax != nil {
+			items := make([]string, len(c.Syntax))
+			for i, item := range c.Syntax {
+				items[i] = item.String()
+			}
+			output = append(output, "    syntax "+strings.Join(items, " "))
+		}
+	}
+	for _, name := range sorted(module.objects.keys) {
+		o := module.objects.at(name)
+		output = append(output, fmt.Sprintf("  object %s %s ::= %v", name, o.Class.Name, o))
+	}
+	for _, name := range sorted(module.objectSets.keys) {
+		set := module.objectSets.at(name)
+		output = append(output, fmt.Sprintf("  set %s %s ::= %v | objects=%d extensible=%s",
+			name, set.Class.Name, set, len(set.Objects), flag(set.IsExtensible)))
+	}
+	return output
+}
+
+func describeType(t *Type) string {
+	text := fmt.Sprintf("%v | %v", t, t.Kind)
+	if t.UniversalType != NoUniversalType {
+		text += fmt.Sprintf(" universal=%v", t.UniversalType)
+	}
+	if t.Tag != nil {
+		mode := "-"
+		if t.TagMode != NoTagMode {
+			mode = t.TagMode.String()
+		}
+		text += fmt.Sprintf(" tag=%v %s", *t.Tag, mode)
+	}
+	if t.IsExtensible {
+		text += " extensible"
+	}
+	if t.Constraint != "" {
+		text += " constraint=" + t.Constraint
+	}
+	if t.DefinedBy != "" {
+		text += " definedBy=" + t.DefinedBy
+	}
+	if t.ReferenceName != "" {
+		text += fmt.Sprintf(" reference=%s.%s", orDash(t.ReferenceModule), t.ReferenceName)
+	}
+	if t.Kind == KindReference {
+		switch {
+		case t.Target == nil:
+			text += " target=none"
+		case t.Target.Name == "":
+			text += " target=(unnamed)"
+		default:
+			text += " target=" + t.Target.Name
+		}
+	}
+	if t.ClassField != nil {
+		text += " field=" + t.ClassField.Name
+	}
+	if t.ObjectSet != nil {
+		if t.ObjectSet.Name != "" {
+			text += " set=" + t.ObjectSet.Name
+		} else {
+			text += " set=" + t.ObjectSet.String()
+		}
+	}
+	if t.Contained != nil {
+		text += " contained=" + t.Contained.String()
+	}
+	if t.ElementName != "" {
+		text += " elementName=" + t.ElementName
+	}
+	if len(t.NamedNumbers) > 0 {
+		names := make([]string, len(t.NamedNumbers))
+		for i, n := range t.NamedNumbers {
+			names[i] = n.String()
+		}
+		text += " named=" + strings.Join(names, ",")
+	}
+	return text
+}
+
+func inside(t *Type, depth int, output []string) []string {
+	if depth > 12 {
+		return output
+	}
+	indent := strings.Repeat(" ", depth*2)
+	for _, c := range t.Components {
+		line := fmt.Sprintf("%s%s: %s", indent, c.Name, describeType(c.Type))
+		if c.IsOptional {
+			line += " OPTIONAL"
+		}
+		if c.DefaultValue != nil {
+			line += " DEFAULT " + c.DefaultValue.String()
+		}
+		if c.IsExtensionAddition {
+			line += " addition"
+		}
+		output = append(output, line)
+		if c.Type.Kind != KindReference {
+			output = inside(c.Type, depth+1, output)
+		}
+	}
+	if t.ElementType != nil {
+		output = append(output, fmt.Sprintf("%sof: %s", indent, describeType(t.ElementType)))
+		if t.ElementType.Kind != KindReference {
+			output = inside(t.ElementType, depth+1, output)
+		}
+	}
+	return output
+}
+
+func vectorOptions(text string) DecodeOptions {
+	var result DecodeOptions
+	for _, part := range strings.Split(text, "+") {
+		switch part {
+		case "der":
+			result |= RequireDER
+		case "cer":
+			result |= RequireCER
+		case "check":
+			result |= CheckConstraints
+		}
+	}
+	return result
+}
+
+// The copies of the modules and of the data in testdata are those of the MiniBer repository, when
+// it is beside this one.
+func TestSchemaVectorsAreThoseOfMiniBer(t *testing.T) {
+	source := os.Getenv("MINIBER_TESTS")
+	if source == "" {
+		source = filepath.Join("..", "MiniBer", "MiniBer.UnitTests")
+	}
+	if _, err := os.Stat(filepath.Join(source, "TestData", "SchemaVectors.txt")); err != nil {
+		t.Skip("the MiniBer repository is not beside this one")
+	}
+	normal := func(content []byte) []byte { return bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n")) }
+	same := func(ours, theirs string) {
+		mine, err := os.ReadFile(ours)
+		if err != nil {
+			t.Errorf("%s is missing: copy it again", ours)
+			return
+		}
+		other, err := os.ReadFile(theirs)
+		if err != nil {
+			t.Errorf("%s is not in the MiniBer repository any more", ours)
+			return
+		}
+		if !bytes.Equal(normal(mine), normal(other)) {
+			t.Errorf("%s is not the file of the MiniBer repository: copy it again", ours)
+		}
+	}
+	for _, name := range []string{"SchemaVectors.txt", "SelfSigned.cer", "SignedCms.der"} {
+		same(filepath.Join("testdata", name), filepath.Join(source, "TestData", name))
+	}
+	for _, folder := range []string{"Asn1Modules", "TestModules"} {
+		count := 0
+		err := filepath.WalkDir(filepath.Join(source, folder), func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".asn") {
+				return err
+			}
+			relative, err := filepath.Rel(source, path)
+			if err != nil {
+				return err
+			}
+			count++
+			same(filepath.Join("testdata", relative), path)
+			return nil
+		})
+		if err != nil || count == 0 {
+			t.Errorf("%s: no modules compared (%v)", folder, err)
+		}
+	}
+}

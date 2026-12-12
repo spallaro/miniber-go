@@ -1,0 +1,467 @@
+package miniber
+
+import (
+	"fmt"
+	"strings"
+)
+
+// maxExpansions is how many times parameterized definitions are read for their uses: one that
+// uses itself with other parameters each time would never end.
+const maxExpansions = 10000
+
+// missingModuleValue stops the reading of a value that refers to a module that was not given:
+// that is reported once, for the module.
+type missingModuleValue struct{}
+
+// ignoreMissing runs a function, and takes no notice if it stops for a value of a module that
+// was not given.
+func ignoreMissing(run func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(*missingModuleValue); !ok {
+				panic(r)
+			}
+		}
+	}()
+	run()
+}
+
+// resolverState is what the resolver keeps of parameterized classes, values, objects and object
+// sets: each read once for what is given for its parameters.
+type resolverState struct {
+	classInstances  ordered[*ObjectClass]
+	valueInstances  map[string]*ValueAssignment
+	objectInstances map[string]any
+	checkedSets     int
+	checkedChoices  map[*Type]bool
+	resolved        map[*ValueAssignment]bool
+}
+
+func (s *resolverState) init() {
+	s.checkedChoices = map[*Type]bool{}
+	s.resolved = map[*ValueAssignment]bool{}
+	s.valueInstances = map[string]*ValueAssignment{}
+	s.objectInstances = map[string]any{}
+}
+
+// readArguments gives what a use gives for the parameters of a parameterized type, object or
+// object set.
+func (r *resolver) readArguments(definition *parameterizedType, use *Module, argumentsStart int, env *environment) []*argument {
+	schema := r.schema
+	var kinds []parameterKind
+	var classes []*ObjectClass
+	for _, param := range definition.parameters {
+		var class *ObjectClass
+		if param.governor != "" {
+			class = r.findClass(param.governor, param.governorModule, definition.module)
+		}
+		lower := isLowerUnit(firstUnit(param.name))
+		// Type:Name with a capital letter is a set of values of the type; not if the governor
+		// comes from a module that is not given, where it can be a class.
+		unknown := false
+		if param.governor != "" && param.governorModule == "" {
+			from, imported := definition.module.imports.get(param.governor)
+			unknown = imported && schema.Module(from) == nil
+		} else {
+			unknown = param.governorModule != "" && schema.Module(param.governorModule) == nil
+		}
+		classes = append(classes, class)
+		kind := parameterValueSet
+		switch {
+		case !param.hasGovernor && lower:
+			kind = parameterUnsupported
+		case !param.hasGovernor:
+			kind = parameterType
+		case class != nil && lower:
+			kind = parameterObject
+		case class != nil:
+			kind = parameterObjectSet
+		case lower:
+			kind = parameterValue
+		case unknown:
+			kind = parameterUnsupported
+		}
+		kinds = append(kinds, kind)
+	}
+	given := parseArgumentsAt(use, argumentsStart, definition.parameters, kinds, classes, env,
+		func(name, qualifier string) *ObjectClass { return r.classIn(env, name, qualifier, use) }, &r.schema.diagnostics)
+	for _, arg := range given {
+		if arg.objectSet != nil {
+			arg.objectSet = r.theSetItIs(arg.objectSet)
+		}
+	}
+	for _, arg := range given {
+		if arg.reference != "" {
+			arg.object = findNamed(r, arg.reference, use, func(m *Module) *ordered[*Object] { return &m.objects })
+			if arg.object == nil {
+				panic(&SchemaError{arg.reference + " is not available.", use.Name, 0, 0})
+			}
+		}
+	}
+	// Sets and objects written in place for a parameter are read like the others.
+	r.collectArguments(given)
+	return given
+}
+
+func (r *resolver) knowsSet(set *ObjectSet) bool {
+	for _, known := range r.allSets {
+		if known == set {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *resolver) knowsObject(object *Object) bool {
+	for _, known := range r.allObjects {
+		if known == object {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *resolver) collectArguments(given []*argument) {
+	for _, arg := range given {
+		if arg.objectSet != nil && !r.knowsSet(arg.objectSet) {
+			r.collectSet(arg.objectSet)
+		}
+		if arg.object != nil && arg.reference == "" && !r.knowsObject(arg.object) {
+			r.collect(arg.object)
+		}
+	}
+}
+
+func environmentOf(definition *parameterizedType, given []*argument) *environment {
+	env := &environment{}
+	for i, arg := range given {
+		env.set(definition.parameters[i].name, arg)
+	}
+	return env
+}
+
+func qualified(qualifier, name string) string {
+	if qualifier != "" {
+		return qualifier + "." + name
+	}
+	return name
+}
+
+// ---------------------------------------------------------------
+// Parameterized classes and values (X.683).
+// ---------------------------------------------------------------
+
+// classInstance gives CLASS{...}: the parameterized class, read with what is given for its
+// parameters. Nil if no parameterized class has that name.
+func (r *resolver) classInstance(name, qualifier string, module *Module, argumentsStart int, env *environment) *ObjectClass {
+	definition := findNamed(r, qualified(qualifier, name), module,
+		func(m *Module) *ordered[*parameterizedType] { return &m.parameterizedClasses })
+	if definition == nil {
+		return nil
+	}
+	given := r.readArguments(definition, module, argumentsStart, env)
+	key := r.keyOf(definition, given, module)
+	if known, ok := r.classInstances.get(key); ok {
+		return known
+	}
+	if r.classInstances.len() >= maxExpansions {
+		panic(&SchemaError{fmt.Sprintf("Parameterized classes expanded more than %d times.", maxExpansions),
+			module.Name, definition.line, definition.column})
+	}
+	instance := parseClassAt(definition.module, definition.bodyStart, definition.name,
+		environmentOf(definition, given), &r.schema.diagnostics)
+	for _, field := range instance.Fields {
+		r.classifyField(field, definition.module)
+	}
+	r.classInstances.set(key, instance)
+	return instance
+}
+
+// valueInstance gives name{...}: the parameterized value, read with what is given for its
+// parameters. Nil if no parameterized value has that name.
+func (r *resolver) valueInstance(use *Value, module *Module) *ValueAssignment {
+	definition := findNamed(r, use.Text, module,
+		func(m *Module) *ordered[*parameterizedType] { return &m.parameterizedValues })
+	if definition == nil {
+		return nil
+	}
+	given := r.readArguments(definition, module, use.argumentsStart, use.environment)
+	key := r.keyOf(definition, given, module)
+	if known, ok := r.valueInstances[key]; ok {
+		return known
+	}
+	if len(r.valueInstances) >= maxExpansions {
+		panic(r.errAt(fmt.Sprintf("Parameterized values expanded more than %d times: %s{...} never ends.",
+			maxExpansions, use.Text), use, module))
+	}
+	t, value := parseValueDefinitionAt(definition.module, definition.bodyStart,
+		environmentOf(definition, given), &r.schema.diagnostics)
+	r.walk(t, r.linkReference)
+	r.walk(t, r.expand)
+	r.walk(t, r.finish)
+	instance := &ValueAssignment{Name: definition.name, Type: t, Value: value, Module: definition.module, bodyStart: -1}
+	r.valueInstances[key] = instance
+	return instance
+}
+
+// referencedValue gives the value a name in a value stands for: a value of the modules, or a
+// parameterized value with what is given for its parameters.
+func (r *resolver) referencedValue(reference *Value, module *Module) *ValueAssignment {
+	if reference.argumentsStart >= 0 {
+		return r.valueInstance(reference, module)
+	}
+	return r.findValue(reference.Text, module)
+}
+
+// ---------------------------------------------------------------
+// Parameterized objects and object sets (X.683).
+// ---------------------------------------------------------------
+
+// expandParameterizedObjects reads Name{...} in the object sets read so far: the object or the
+// set, with what is given for the parameters.
+func (r *resolver) expandParameterizedObjects() {
+	for ; r.checkedSets < len(r.allSets); r.checkedSets++ {
+		set := r.allSets[r.checkedSets]
+		var elements []*objectSetElement
+		for _, top := range set.elements {
+			elements = append(elements, top.all()...)
+		}
+		for _, element := range elements {
+			if element.argumentsStart < 0 || element.object != nil || element.set != nil || element.reference == "" {
+				continue
+			}
+			definition := findNamed(r, element.reference, set.Module,
+				func(m *Module) *ordered[*parameterizedType] { return &m.parameterizedObjects })
+			if definition == nil {
+				continue // reported when the objects of the set are put together
+			}
+			if len(r.objectInstances) >= maxExpansions {
+				panic(&SchemaError{fmt.Sprintf("Parameterized objects expanded more than %d times: %s{...} never ends.",
+					maxExpansions, element.reference), set.Module.Name, element.line, element.column})
+			}
+			failure := attempt(func() {
+				given := r.readArguments(definition, set.Module, element.argumentsStart, element.environment)
+				env := environmentOf(definition, given)
+				class := r.classIn(env, definition.governor, definition.governorModule, definition.module)
+				if class == nil {
+					panic(&SchemaError{definition.governor + " is not a class.", set.Module.Name, element.line, element.column})
+				}
+				key := r.keyOf(definition, given, set.Module)
+				instance, known := r.objectInstances[key]
+				if !known {
+					if definition.isSet {
+						read := parseObjectSetAt(definition.module, definition.bodyStart, "", class, &r.schema.diagnostics, env)
+						r.collectSet(read)
+						instance = read
+					} else {
+						read := parseObjectAt(definition.module, definition.bodyStart, "", class, &r.schema.diagnostics, env)
+						r.collect(read)
+						instance = read
+					}
+					r.objectInstances[key] = instance
+				}
+				element.set, _ = instance.(*ObjectSet)
+				element.object, _ = instance.(*Object)
+			})
+			if failure != nil {
+				leftOut := ""
+				if set.Name != "" {
+					leftOut = " " + set.Name
+				}
+				r.diagnose(fmt.Sprintf("Parameterized %s{...} is not supported (%s): left out of the object set%s.",
+					element.reference, trimEnd(failure.Error(), '.'), leftOut), set.Module.Name, element.line, element.column)
+				element.reference = ""
+				element.argumentsStart = -1
+				element.union = []*objectSetElement{} // nothing
+			}
+		}
+	}
+}
+
+// instantiate gives the type, read with what the use gives for the parameters; the one already
+// read, if the same was given before.
+func (r *resolver) instantiate(use *Type, definition *parameterizedType) *Type {
+	given := r.readArguments(definition, use.Module, use.argumentsStart, use.environment)
+	key := r.keyOf(definition, given, use.Module)
+	if known, ok := r.instances.get(key); ok {
+		return known
+	}
+	env := environmentOf(definition, given)
+	var instance *Type
+	if definition.isValueSet {
+		instance = parseValueSetTypeAt(definition.module, definition.bodyStart, &r.schema.diagnostics, env)
+	} else {
+		instance = parseTypeAt(definition.module, definition.bodyStart, env, &r.schema.diagnostics)
+	}
+	instance.Name = definition.name
+	instance.argumentNames = argumentNames(given)
+	r.instances.set(key, instance)
+	r.collectArguments(given)
+	return instance
+}
+
+// valueSetType: "Name Governor ::= { ... }" where the governor is a type that is there, the value
+// set as a type. Nil if the governor is not a type (a class of a module not given, a name that is
+// not defined).
+func (r *resolver) valueSetType(module *Module, pending *pendingSet) *Type {
+	var result *Type
+	if attempt(func() {
+		t := parseValueSetTypeAt(module, pending.governorStart(), &r.schema.diagnostics, nil)
+		governor := t
+		for governor.Kind == KindReference && governor.Target != nil {
+			governor = governor.Target
+		}
+		if governor.Kind == KindReference {
+			if found := r.lookup(governor); found == nil || found.Kind == KindOpenType {
+				return
+			}
+		}
+		result = t
+	}) != nil {
+		return nil
+	}
+	return result
+}
+
+func (r *resolver) collect(item *Object) {
+	r.allObjects = append(r.allObjects, item)
+	for _, setting := range item.Settings {
+		if setting.Object != nil {
+			r.collect(setting.Object)
+		}
+		if setting.ObjectSet != nil {
+			r.collectSet(setting.ObjectSet)
+		}
+	}
+}
+
+func (r *resolver) collectSet(set *ObjectSet) {
+	r.allSets = append(r.allSets, set)
+	for _, top := range set.elements {
+		for _, element := range top.all() {
+			if element.object != nil && !r.knowsObject(element.object) {
+				r.collect(element.object)
+			}
+		}
+	}
+}
+
+// objectTypes gives the types the objects give for their type fields.
+func (r *resolver) objectTypes() []*Type {
+	var types []*Type
+	for _, item := range r.allObjects {
+		for _, setting := range item.Settings {
+			if setting.Type != nil {
+				types = append(types, setting.Type)
+			}
+		}
+	}
+	return types
+}
+
+// findNamed looks for a name as it is written in a module: its own, one it imports, or
+// Module.Name. The zero value (nil) if there is none.
+func findNamed[T any](r *resolver, name string, module *Module, table func(*Module) *ordered[T]) (found T) {
+	if dot := strings.Index(name, "."); dot > 0 {
+		if other := r.schema.Module(name[:dot]); other != nil {
+			return table(other).at(name[dot+1:])
+		}
+		return found
+	}
+	if local, ok := table(module).get(name); ok {
+		return local
+	}
+	if from, ok := module.imports.get(name); ok {
+		if source := r.schema.Module(from); source != nil {
+			return table(source).at(name)
+		}
+	}
+	return found
+}
+
+// linkObjects links the references between objects and sets, the values of the fields, the
+// objects of each set.
+func (r *resolver) linkObjects() {
+	for _, item := range r.allObjects {
+		for _, setting := range item.Settings {
+			if setting.reference != "" {
+				if setting.Field.Kind == FieldObject {
+					setting.Object = findNamed(r, setting.reference, item.Module, func(m *Module) *ordered[*Object] { return &m.objects })
+				} else {
+					setting.ObjectSet = findNamed(r, setting.reference, item.Module, func(m *Module) *ordered[*ObjectSet] { return &m.objectSets })
+				}
+				if setting.Object == nil && setting.ObjectSet == nil {
+					// Not defined, passed over, or of a module that was not given.
+					r.diagnose(fmt.Sprintf("%s, given for &%s, is not available: the field is left empty.",
+						setting.reference, setting.Name()), item.Module.Name, setting.Line, setting.Column)
+				}
+			} else if setting.Value != nil && (setting.Field.Kind == FieldFixedTypeValue || setting.Field.Kind == FieldVariableTypeValue) {
+				r.resolveSetting(item, setting)
+			}
+		}
+	}
+	done := map[*ObjectSet]bool{}
+	for _, set := range r.allSets {
+		r.flatten(set, done, map[*ObjectSet]bool{})
+	}
+}
+
+func (r *resolver) resolveSetting(item *Object, setting *FieldSetting) {
+	// The type of the value: the one of the field, or the one the object gives for the field that
+	// holds it.
+	var t *Type
+	if setting.Field.Kind == FieldFixedTypeValue {
+		t = setting.Field.Type.Resolve()
+	} else if held := item.Get(setting.Field.TypeField); held != nil {
+		t = held.Type.Resolve()
+	}
+	if t == nil {
+		return
+	}
+	value := setting.Value
+	// A value of a module that was not given is reported by the diagnostic of that module.
+	ignoreMissing(func() {
+		switch t.Kind {
+		case KindObjectIdentifier, KindRelativeOID:
+			if value.ObjectIdentifier == "" {
+				value.ObjectIdentifier = r.oid(value, item.Module, map[*ValueAssignment]bool{}, t.Kind == KindRelativeOID)
+			}
+		case KindInteger, KindEnumerated:
+			if value.Number == nil {
+				value.Number = r.integerValue(value, item.Module, map[*ValueAssignment]bool{}, t)
+			}
+		}
+	})
+}
+
+func (r *resolver) flatten(set *ObjectSet, done, visiting map[*ObjectSet]bool) []*Object {
+	if done[set] {
+		return set.Objects
+	}
+	if visiting[set] {
+		panic(&SchemaError{fmt.Sprintf("Object set %s refers back to itself.", set.Name), set.Module.Name, set.Line, set.Column})
+	}
+	visiting[set] = true
+	var objects []*Object
+	seen := map[*Object]bool{}
+	for _, element := range set.elements {
+		for _, item := range r.evaluate(element, set, done, visiting) {
+			if item.Class != set.Class {
+				name := item.Name
+				if name == "" {
+					name = "An object"
+				}
+				panic(&SchemaError{fmt.Sprintf("%s is of class %s, not %s.", name, item.Class.Name, set.Class.Name),
+					set.Module.Name, element.line, element.column})
+			}
+			if !seen[item] {
+				seen[item] = true
+				objects = append(objects, item)
+			}
+		}
+	}
+	set.Objects = objects
+	delete(visiting, set)
+	done[set] = true
+	return objects
+}

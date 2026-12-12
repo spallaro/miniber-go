@@ -1,0 +1,712 @@
+package miniber
+
+import (
+	"fmt"
+	"math/big"
+	"strings"
+	"unicode/utf8"
+)
+
+// A constraint of X.680 (clauses 49 to 51), parsed from the text kept in Type.Constraint, and
+// tested against decoded values.
+//
+// A test has three answers. "Unknown" is given by what can't be decided here: user-defined and
+// contents constraints, patterns, values outside the root of an extensible constraint, anything
+// the parser doesn't understand. Only a definite "no" refuses a value.
+type answer int
+
+const (
+	answerNo answer = iota
+	answerYes
+	answerUnknown
+)
+
+// constraintContext is what a test needs besides the value: where to find referenced types, and
+// what failed.
+type constraintContext struct {
+	// What was not allowed, for the message: "the size 9", "the character 'a'"...
+	reason   string
+	depth    int
+	findType func(name string, module *Module) *Type
+	testType func(t *Type, value any, context *constraintContext) answer
+}
+
+// constraint tests a value: a *big.Int, a string, a bool, a []byte, a BitString, or the *Element
+// of a constructed value. Inside FROM (alphabet) the value is one character, and a string stands
+// for the set of its characters.
+type constraint interface {
+	test(value any, alphabet bool, context *constraintContext) answer
+}
+
+// ---------------------------------------------------------------
+// Elements.
+// ---------------------------------------------------------------
+
+type notInterpreted struct{}
+
+func (notInterpreted) test(any, bool, *constraintContext) answer { return answerUnknown }
+
+func yesOrNo(allowed bool) answer {
+	if allowed {
+		return answerYes
+	}
+	return answerNo
+}
+
+func isOneCharacter(text string) bool { return utf8.RuneCountInString(text) == 1 }
+
+func isOf(value any) (*Element, bool) {
+	element, ok := value.(*Element)
+	if !ok || element == nil || element.Kind() != KindSequenceOf && element.Kind() != KindSetOf {
+		return nil, false
+	}
+	return element, true
+}
+
+// singleValue holds a *big.Int, a bool or a string.
+type singleValue struct{ literal any }
+
+func (c singleValue) test(value any, alphabet bool, _ *constraintContext) answer {
+	switch expected := c.literal.(type) {
+	case *big.Int:
+		if given, ok := value.(*big.Int); ok {
+			return yesOrNo(given.Cmp(expected) == 0)
+		}
+	case bool:
+		if given, ok := value.(bool); ok {
+			return yesOrNo(given == expected)
+		}
+	case string:
+		if given, ok := value.(string); ok {
+			// In a permitted alphabet a string is the set of its characters (51.7.3).
+			if alphabet {
+				return yesOrNo(strings.Contains(expected, given))
+			}
+			return yesOrNo(given == expected)
+		}
+	}
+	return answerUnknown
+}
+
+// valueRange: the bounds are numbers or strings of one character; nil is MIN or MAX.
+type valueRange struct {
+	minimum     any
+	minimumOpen bool
+	maximum     any
+	maximumOpen bool
+}
+
+func (c valueRange) test(value any, alphabet bool, _ *constraintContext) answer {
+	// Numbers are compared with numbers, characters with characters.
+	_, lowText := c.minimum.(string)
+	_, highText := c.maximum.(string)
+	characters := lowText || highText
+	var point *big.Int
+	switch given := value.(type) {
+	case *big.Int:
+		if characters {
+			return answerUnknown
+		}
+		point = given
+	case string:
+		if !characters {
+			return answerUnknown
+		}
+		if given != "" && (alphabet || isOneCharacter(given)) {
+			first, _ := utf8.DecodeRuneInString(given)
+			point = big.NewInt(int64(first))
+		}
+	}
+	low, lowKnown := rangeBound(c.minimum)
+	high, highKnown := rangeBound(c.maximum)
+	if point == nil || !lowKnown || !highKnown {
+		return answerUnknown
+	}
+	above := low == nil || point.Cmp(low) > 0 || !c.minimumOpen && point.Cmp(low) == 0
+	below := high == nil || point.Cmp(high) < 0 || !c.maximumOpen && point.Cmp(high) == 0
+	return yesOrNo(above && below)
+}
+
+// rangeBound gives the bound as a number; nil for MIN and MAX; not known for what is not a bound.
+func rangeBound(bound any) (*big.Int, bool) {
+	switch value := bound.(type) {
+	case nil:
+		return nil, true
+	case *big.Int:
+		return value, true
+	case string:
+		if isOneCharacter(value) {
+			first, _ := utf8.DecodeRuneInString(value)
+			return big.NewInt(int64(first)), true
+		}
+	}
+	return nil, false
+}
+
+type sizeConstraint struct{ inner constraint }
+
+func (c sizeConstraint) test(value any, _ bool, context *constraintContext) answer {
+	size := 0
+	switch given := value.(type) {
+	case string:
+		size = utf8.RuneCountInString(given) // characters
+	case []byte:
+		size = len(given)
+	case BitString:
+		size = given.Len()
+	default:
+		of, ok := isOf(value)
+		if !ok {
+			return answerUnknown
+		}
+		size = len(of.items)
+	}
+	result := c.inner.test(big.NewInt(int64(size)), false, context)
+	if result == answerNo {
+		context.reason = fmt.Sprintf("the size %d", size)
+	}
+	return result
+}
+
+type fromConstraint struct{ inner constraint }
+
+func (c fromConstraint) test(value any, _ bool, context *constraintContext) answer {
+	text, ok := value.(string)
+	if !ok {
+		return answerUnknown
+	}
+	result := answerYes
+	for _, character := range text {
+		switch c.inner.test(string(character), true, context) {
+		case answerNo:
+			if character >= 0x20 && character <= 0x7e {
+				context.reason = fmt.Sprintf("the character '%c'", character)
+			} else {
+				context.reason = fmt.Sprintf("the character U+%04X", character)
+			}
+			return answerNo
+		case answerUnknown:
+			result = answerUnknown
+		}
+	}
+	return result
+}
+
+// withComponent is WITH COMPONENT: every element of a SEQUENCE OF or SET OF.
+type withComponent struct{ inner constraint }
+
+func (c withComponent) test(value any, _ bool, context *constraintContext) answer {
+	of, ok := isOf(value)
+	if !ok {
+		return answerUnknown
+	}
+	result := answerYes
+	for _, item := range of.items {
+		switch c.inner.test(constraintValueOf(item), false, context) {
+		case answerNo:
+			return answerNo
+		case answerUnknown:
+			result = answerUnknown
+		}
+	}
+	return result
+}
+
+type presence int
+
+const (
+	presenceAny presence = iota
+	presencePresent
+	presenceAbsent
+	presenceOptional
+)
+
+type componentConstraint struct {
+	name     string
+	value    constraint
+	presence presence
+}
+
+// withComponents is WITH COMPONENTS: the components of a SEQUENCE, SET or CHOICE.
+type withComponents struct {
+	components []componentConstraint
+	partial    bool
+}
+
+func (c withComponents) test(value any, _ bool, context *constraintContext) answer {
+	element, ok := value.(*Element)
+	if !ok || element == nil || element.Kind() != KindSequence && element.Kind() != KindSet && element.Kind() != KindChoice {
+		return answerUnknown
+	}
+	isChoice := element.Kind() == KindChoice
+	find := func(name string) *Element {
+		if isChoice {
+			if element.hasChoice && element.choice == name {
+				return element.chosen
+			}
+			return nil
+		}
+		for _, f := range element.fields {
+			if f.name == name && !f.isDefault {
+				return f
+			}
+		}
+		return nil
+	}
+	result := answerYes
+	listed := map[string]bool{}
+	for _, component := range c.components {
+		listed[component.name] = true
+		field := find(component.name)
+		// 51.8.9: in a full specification, a component without PRESENT or ABSENT is PRESENT.
+		expected := component.presence
+		if expected == presenceAny && !c.partial && component.value == nil {
+			expected = presencePresent
+		}
+		if expected == presencePresent && field == nil {
+			context.reason = "the absence of " + component.name
+			return answerNo
+		}
+		if expected == presenceAbsent && field != nil {
+			context.reason = "the presence of " + component.name
+			return answerNo
+		}
+		if field != nil && component.value != nil {
+			switch component.value.test(constraintValueOf(field), false, context) {
+			case answerNo:
+				reason := context.reason
+				if reason == "" {
+					reason = "the value"
+				}
+				context.reason = reason + " of " + component.name
+				return answerNo
+			case answerUnknown:
+				result = answerUnknown
+			}
+		}
+	}
+	if !c.partial {
+		// 51.8.9: components that are not listed must be absent.
+		extra := ""
+		if isChoice {
+			if element.hasChoice && !listed[element.choice] {
+				context.reason = "the presence of " + element.choice
+				return answerNo
+			}
+		} else {
+			for _, f := range element.fields {
+				if !f.isDefault && !listed[f.name] {
+					extra = f.name
+					context.reason = "the presence of " + extra
+					return answerNo
+				}
+			}
+		}
+	}
+	return result
+}
+
+// containedSubtype holds the values of another type.
+type containedSubtype struct {
+	typeName string
+	module   *Module
+}
+
+func (c containedSubtype) test(value any, _ bool, context *constraintContext) answer {
+	t := context.findType(c.typeName, c.module)
+	if t == nil {
+		return answerUnknown
+	}
+	return context.testType(t, value, context)
+}
+
+type unionConstraint struct{ parts []constraint }
+
+func (c unionConstraint) test(value any, alphabet bool, context *constraintContext) answer {
+	result := answerNo
+	reason := ""
+	for _, part := range c.parts {
+		switch part.test(value, alphabet, context) {
+		case answerYes:
+			context.reason = ""
+			return answerYes
+		case answerUnknown:
+			result = answerUnknown
+		}
+		if reason == "" {
+			reason = context.reason
+		}
+	}
+	context.reason = ""
+	if len(c.parts) == 1 {
+		context.reason = reason
+	}
+	return result
+}
+
+type intersectionConstraint struct{ parts []constraint }
+
+func (c intersectionConstraint) test(value any, alphabet bool, context *constraintContext) answer {
+	result := answerYes
+	for _, part := range c.parts {
+		switch part.test(value, alphabet, context) {
+		case answerNo:
+			return answerNo
+		case answerUnknown:
+			result = answerUnknown
+		}
+	}
+	return result
+}
+
+// exceptConstraint is "included EXCEPT excluded"; ALL EXCEPT has no included part.
+type exceptConstraint struct {
+	included constraint
+	excluded constraint
+}
+
+func (c exceptConstraint) test(value any, alphabet bool, context *constraintContext) answer {
+	inside := answerYes
+	if c.included != nil {
+		inside = c.included.test(value, alphabet, context)
+	}
+	if inside == answerNo {
+		return answerNo
+	}
+	outside := c.excluded.test(value, alphabet, context)
+	context.reason = ""
+	if outside == answerYes {
+		return answerNo
+	}
+	if inside == answerYes && outside == answerNo {
+		return answerYes
+	}
+	return answerUnknown
+}
+
+// extensibleConstraint is "root, ...": values outside the root may come from a later version, so
+// they are not refused (X.680 50.4).
+type extensibleConstraint struct{ root constraint }
+
+func (c extensibleConstraint) test(value any, alphabet bool, context *constraintContext) answer {
+	result := c.root.test(value, alphabet, context)
+	context.reason = ""
+	if result == answerYes {
+		return answerYes
+	}
+	return answerUnknown
+}
+
+// constraintValueOf gives the value a constraint is tested against: plain for the simple types,
+// the element itself for the constructed ones.
+func constraintValueOf(element *Element) any {
+	if element.Kind() == KindChoice && element.chosen != nil {
+		return element
+	}
+	switch element.Kind() {
+	case KindSequence, KindSet, KindSequenceOf, KindSetOf:
+		return element
+	case KindTime:
+		if element.timeText != "" {
+			return element.timeText
+		}
+	}
+	return element.value
+}
+
+// ---------------------------------------------------------------
+// Parser.
+// ---------------------------------------------------------------
+
+type notUnderstood struct{}
+
+// parseConstraint parses the text of Type.Constraint: a series of "(...)" constraints, all of
+// which apply, or "SIZE (...)" written before OF. Text that is not understood is not interpreted.
+// constantValue gives the *big.Int or the string a name stands for, or nil.
+func parseConstraint(text string, module *Module, constantValue func(name string, module *Module) any) (result constraint) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(notUnderstood); !ok {
+				if _, schema := r.(*SchemaError); !schema {
+					panic(r)
+				}
+			}
+			result = notInterpreted{}
+		}
+	}()
+	tokens, err := tokenize(text)
+	if err != nil {
+		return notInterpreted{}
+	}
+	p := &constraintParser{tokens: tokens, module: module, constantValue: constantValue}
+	return p.parseAll()
+}
+
+const maxConstraintNesting = 50
+
+type constraintParser struct {
+	tokens        []*token
+	pos           int
+	nesting       int
+	module        *Module
+	constantValue func(name string, module *Module) any
+}
+
+func (p *constraintParser) peekAt(ahead int) *token {
+	return p.tokens[min(p.pos+ahead, len(p.tokens)-1)]
+}
+
+func (p *constraintParser) peek() *token { return p.peekAt(0) }
+
+func (p *constraintParser) next() *token {
+	t := p.tokens[min(p.pos, len(p.tokens)-1)]
+	p.pos++
+	return t
+}
+
+func (p *constraintParser) accept(text string) bool {
+	if !p.peek().is(text) {
+		return false
+	}
+	p.pos++
+	return true
+}
+
+func (p *constraintParser) expect(text string) {
+	if !p.accept(text) {
+		panic(notUnderstood{})
+	}
+}
+
+func (p *constraintParser) parseAll() constraint {
+	var all []constraint
+	for p.peek().kind != tokenEndOfText {
+		if p.accept("SIZE") {
+			all = append(all, sizeConstraint{p.parenthesized()})
+		} else {
+			all = append(all, p.parenthesized())
+		}
+	}
+	if len(all) == 0 {
+		panic(notUnderstood{})
+	}
+	if len(all) == 1 {
+		return all[0]
+	}
+	return intersectionConstraint{all}
+}
+
+// parenthesized: "(" ElementSetSpecs [ "," "..." [ "," additions ] ] [ "!" exception ] ")"
+func (p *constraintParser) parenthesized() constraint {
+	p.nesting++
+	if p.nesting > maxConstraintNesting {
+		panic(notUnderstood{})
+	}
+	p.expect("(")
+	var result constraint
+	if t := p.peek(); t.is("CONSTRAINED") || t.is("CONTAINING") || t.is("ENCODED") || t.is("{") {
+		// User-defined, contents and table constraints: nothing to test.
+		p.skipToClosing()
+		result = notInterpreted{}
+	} else {
+		result = p.elementSet()
+		if p.accept(",") {
+			p.expect("...")
+			if p.accept(",") {
+				p.elementSet() // additions: values of later versions
+			}
+			result = extensibleConstraint{result}
+		}
+		if p.peek().is("!") {
+			p.skipToClosing() // exception specification
+		}
+	}
+	p.expect(")")
+	p.nesting--
+	return result
+}
+
+func (p *constraintParser) skipToClosing() {
+	depth := 0
+	for {
+		t := p.peek()
+		switch {
+		case t.kind == tokenEndOfText:
+			panic(notUnderstood{})
+		case t.is("(") || t.is("{") || t.is("["):
+			depth++
+		case t.is(")") && depth == 0:
+			return
+		case t.is(")") || t.is("}") || t.is("]"):
+			depth--
+		}
+		p.pos++
+	}
+}
+
+func (p *constraintParser) elementSet() constraint {
+	if p.accept("ALL") {
+		p.expect("EXCEPT")
+		return exceptConstraint{nil, p.elements()}
+	}
+	unions := []constraint{p.intersections()}
+	for p.accept("|") || p.accept("UNION") {
+		unions = append(unions, p.intersections())
+	}
+	if len(unions) == 1 {
+		return unions[0]
+	}
+	return unionConstraint{unions}
+}
+
+func (p *constraintParser) intersections() constraint {
+	parts := []constraint{p.intersectionElements()}
+	for p.accept("^") || p.accept("INTERSECTION") {
+		parts = append(parts, p.intersectionElements())
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	return intersectionConstraint{parts}
+}
+
+func (p *constraintParser) intersectionElements() constraint {
+	elements := p.elements()
+	if p.accept("EXCEPT") {
+		return exceptConstraint{elements, p.elements()}
+	}
+	return elements
+}
+
+func (p *constraintParser) elements() constraint {
+	t := p.peek()
+	if t.is("(") {
+		p.nesting++
+		if p.nesting > maxConstraintNesting {
+			panic(notUnderstood{})
+		}
+		p.pos++
+		inner := p.elementSet()
+		p.expect(")")
+		p.nesting--
+		return inner
+	}
+	if p.accept("SIZE") {
+		return sizeConstraint{p.parenthesized()}
+	}
+	if p.accept("FROM") {
+		return fromConstraint{p.parenthesized()}
+	}
+	if p.accept("PATTERN") {
+		p.next()
+		return notInterpreted{}
+	}
+	if p.accept("WITH") {
+		if p.accept("COMPONENT") {
+			return withComponent{p.parenthesized()}
+		}
+		p.expect("COMPONENTS")
+		return p.components()
+	}
+	if p.accept("INCLUDES") {
+		return p.containedType()
+	}
+	if t.isTypeReference() && !t.is("MIN") && !t.is("MAX") && !t.is("TRUE") && !t.is("FALSE") {
+		return p.containedType()
+	}
+	low, lowUnbounded := p.bound()
+	lowOpen := p.accept("<")
+	if !p.accept("..") {
+		if lowOpen || lowUnbounded || low == nil {
+			panic(notUnderstood{})
+		}
+		return singleValue{low}
+	}
+	highOpen := p.accept("<")
+	high, _ := p.bound()
+	return valueRange{low, lowOpen, high, highOpen}
+}
+
+func (p *constraintParser) containedType() constraint {
+	name := p.next()
+	if !name.isTypeReference() {
+		panic(notUnderstood{})
+	}
+	text := name.text
+	if p.peek().is(".") && p.peekAt(1).isTypeReference() {
+		p.pos++
+		text += "." + p.next().text
+	}
+	return containedSubtype{text, p.module}
+}
+
+// components: "{" [ "..." "," ] name [ "(" constraint ")" ] [ PRESENT | ABSENT | OPTIONAL ] "," ... "}"
+func (p *constraintParser) components() constraint {
+	p.expect("{")
+	partial := false
+	if p.accept("...") {
+		partial = true
+		p.expect(",")
+	}
+	var components []componentConstraint
+	for {
+		name := p.next()
+		if !name.isValueReference() {
+			panic(notUnderstood{})
+		}
+		var value constraint
+		if p.peek().is("(") {
+			value = p.parenthesized()
+		}
+		present := presenceAny
+		switch {
+		case p.accept("PRESENT"):
+			present = presencePresent
+		case p.accept("ABSENT"):
+			present = presenceAbsent
+		case p.accept("OPTIONAL"):
+			present = presenceOptional
+		}
+		components = append(components, componentConstraint{name.text, value, present})
+		if !p.accept(",") {
+			break
+		}
+	}
+	p.expect("}")
+	return withComponents{components, partial}
+}
+
+// bound gives a value: a number, a string, TRUE or FALSE, an INTEGER value reference; nil and
+// unbounded for MIN and MAX.
+func (p *constraintParser) bound() (value any, unbounded bool) {
+	t := p.next()
+	switch {
+	case t.is("MIN") || t.is("MAX"):
+		return nil, true
+	case t.is("TRUE"):
+		return true, false
+	case t.is("FALSE"):
+		return false, false
+	case t.kind == tokenCString:
+		return t.text, false
+	}
+	negative := false
+	if t.is("-") {
+		negative = true
+		t = p.next()
+	}
+	if t.kind == tokenNumber && t.text != "" && allDigits([]byte(t.text)) {
+		number, _ := new(big.Int).SetString(t.text, 10)
+		if negative {
+			number.Neg(number)
+		}
+		return number, false
+	}
+	if !negative && t.isValueReference() {
+		// An INTEGER value, or an OBJECT IDENTIFIER value (dotted, as the decoder gives it).
+		if value := p.constantValue(t.text, p.module); value != nil {
+			return value, false
+		}
+	}
+	panic(notUnderstood{})
+}
