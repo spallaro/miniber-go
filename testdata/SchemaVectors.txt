@@ -13096,3 +13096,14 @@ xml: <One><T>a</T></One>
 xml.der: 30030C0161
 > xml none One <One><>a</></One>
 error: Invalid XML
+# A "}" before "::=" with no "{" of its own, after a class that is not understood: an error, not a parser that never ends.
+> text
+| M DEFINITIONS ::= BEGIN
+|   C ::= CLASS &a
+|   A } ::= INTEGER
+|   B ::= BOOLEAN
+| END
+error: Expected an assignment, found "}". (module M, line 3, column 5)
+> text
+| M DEFINITIONS ::= BEGIN C ::= CLASS &a A } ::= INTEGER B ::= BOOLEAN END
+error: Expected an assignment, found "}". (module M, line 1, column 42)
