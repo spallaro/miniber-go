@@ -72,6 +72,28 @@ func TestReadmeSchemaExample(t *testing.T) {
 	if _, err := schema.Encode("Order", map[string]any{"number": 0, "customer": "Ada", "items": []any{}}, DER); err != nil {
 		t.Error(err)
 	}
+	json, err := schema.ToJSON(order, false)
+	if err != nil || json != `{"number":7,"customer":"Ada","items":[{"name":"pen","quantity":3}]}` {
+		t.Error(json, err)
+	}
+	xml, err := schema.ToXML(order, true)
+	if err != nil || !strings.HasPrefix(xml, "<Order>\n  <number>7</number>\n") {
+		t.Error(xml, err)
+	}
+	same, err := schema.FromJSON(json, "Order", CheckConstraints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := schema.EncodeElement(same, DER); err != nil || string(again) != string(data) {
+		t.Error("the JSON read back is not the same value", err)
+	}
+	fromXML, err := schema.FromXML(xml, "Order", CheckConstraints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := schema.EncodeElement(fromXML, DER); err != nil || string(again) != string(data) {
+		t.Error("the XML read back is not the same value", err)
+	}
 	order2, _ := schema.Type("Order")
 	if _, err := (SchemaEncoder{Schema: schema, CheckConstraints: true}).Encode(order2, map[string]any{"number": 0, "customer": "Ada", "items": []any{}}); err == nil {
 		t.Error("the constraint was not checked")

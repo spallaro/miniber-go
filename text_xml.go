@@ -1,0 +1,1082 @@
+package miniber
+
+import (
+	"fmt"
+	"math"
+	"math/big"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+)
+
+// XML for the basic XML Encoding Rules (X.693, BASIC-XER).
+
+// ---------------------------------------------------------------
+// A reader of XML: elements and text. No DTD, no entities but the five of XML and the character
+// references: the text is not trusted. Attributes, comments and processing instructions are
+// skipped. Lines and positions count UTF-16 units, as in the other MiniBer libraries.
+// ---------------------------------------------------------------
+
+// xmlChild is an element or a piece of text inside an element.
+type xmlChild struct {
+	element *xmlElement
+	text    string
+}
+
+type xmlElement struct {
+	// The name, without the prefix of a namespace.
+	name     string
+	line     int
+	position int
+	children []xmlChild
+}
+
+func (e *xmlElement) hasElements() bool {
+	for _, c := range e.children {
+		if c.element != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *xmlElement) elements() []*xmlElement {
+	var elements []*xmlElement
+	for _, c := range e.children {
+		if c.element != nil {
+			elements = append(elements, c.element)
+		}
+	}
+	return elements
+}
+
+// value gives the text in the element and in the elements inside it.
+func (e *xmlElement) value() string {
+	var text strings.Builder
+	pending := []xmlChild{{element: e}}
+	for len(pending) > 0 {
+		next := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if next.element == nil {
+			text.WriteString(next.text)
+			continue
+		}
+		for i := len(next.element.children) - 1; i >= 0; i-- {
+			pending = append(pending, next.element.children[i])
+		}
+	}
+	return text.String()
+}
+
+func isNameStart(code uint16) bool {
+	return code >= 0x41 && code <= 0x5a || code >= 0x61 && code <= 0x7a || code == 0x5f || code == 0x3a || code >= 0x80
+}
+
+func isNameChar(code uint16) bool {
+	return isNameStart(code) || code >= 0x30 && code <= 0x39 || code == 0x2d || code == 0x2e
+}
+
+func isXMLSpace(code uint16) bool {
+	return code == 0x20 || code == 0x09 || code == 0x0a || code == 0x0d
+}
+
+type xmlReader struct {
+	xml        []uint16
+	pos        int
+	lineStarts []int
+}
+
+func parseXML(text string) *xmlElement {
+	r := &xmlReader{xml: unitsOf(text), lineStarts: []int{0}}
+	for i, c := range r.xml {
+		if c == 0x0a || c == 0x0d && r.unit(i+1) != 0x0a {
+			r.lineStarts = append(r.lineStarts, i+1)
+		}
+	}
+	return r.parse()
+}
+
+// unit gives the unit at an index; 0 past the end.
+func (r *xmlReader) unit(index int) uint16 {
+	if index < len(r.xml) {
+		return r.xml[index]
+	}
+	return 0
+}
+
+func (r *xmlReader) error(message string, at int) *ParseError {
+	line, position := r.where(at)
+	return &ParseError{msg: fmt.Sprintf("Invalid XML: %s (line %d, position %d).", message, line, position)}
+}
+
+func (r *xmlReader) where(offset int) (line, position int) {
+	low, high := 0, len(r.lineStarts)-1
+	for low < high {
+		middle := (low + high + 1) >> 1
+		if r.lineStarts[middle] <= offset {
+			low = middle
+		} else {
+			high = middle - 1
+		}
+	}
+	return low + 1, offset - r.lineStarts[low] + 1
+}
+
+func (r *xmlReader) skipSpace() {
+	for r.pos < len(r.xml) && isXMLSpace(r.xml[r.pos]) {
+		r.pos++
+	}
+}
+
+func (r *xmlReader) startsWith(word string) bool { return unitsStartWith(r.xml, r.pos, word) }
+
+// indexOf gives where a word is, from an index on; -1 if it is not there.
+func (r *xmlReader) indexOf(word string, from int) int {
+	for i := from; i+len(word) <= len(r.xml); i++ {
+		if unitsStartWith(r.xml, i, word) {
+			return i
+		}
+	}
+	return -1
+}
+
+func (r *xmlReader) skipTo(end, what string) []uint16 {
+	at := r.indexOf(end, r.pos)
+	if at < 0 {
+		panic(r.error(what+" not closed", r.pos))
+	}
+	text := r.xml[r.pos:at]
+	r.pos = at + len(end)
+	return text
+}
+
+// misc passes over comments, processing instructions and white space, outside the root element.
+func (r *xmlReader) misc() {
+	for {
+		r.skipSpace()
+		switch {
+		case r.startsWith("<!--"):
+			r.pos += 4
+			r.skipTo("-->", "comment")
+		case r.startsWith("<?"):
+			r.pos += 2
+			r.skipTo("?>", "processing instruction")
+		default:
+			return
+		}
+	}
+}
+
+func (r *xmlReader) name() string {
+	start := r.pos
+	if r.pos >= len(r.xml) || !isNameStart(r.xml[r.pos]) {
+		panic(r.error("a name expected", r.pos))
+	}
+	for r.pos < len(r.xml) && isNameChar(r.xml[r.pos]) {
+		r.pos++
+	}
+	return stringOfUnits(r.xml[start:r.pos])
+}
+
+func (r *xmlReader) parse() *xmlElement {
+	xml := r.xml
+	r.misc()
+	if r.startsWith("<!DOCTYPE") {
+		panic(r.error("a DTD is not allowed", r.pos))
+	}
+	if r.pos+1 >= len(xml) || xml[r.pos] != '<' || !isNameStart(xml[r.pos+1]) {
+		panic(r.error("an element expected", r.pos))
+	}
+	type opened struct {
+		element   *xmlElement
+		qualified string
+	}
+	var root *xmlElement
+	var open []opened
+	var text []uint16
+	flush := func() {
+		if len(text) > 0 {
+			top := open[len(open)-1].element
+			top.children = append(top.children, xmlChild{text: stringOfUnits(text)})
+			text = text[:0]
+		}
+	}
+	for {
+		if r.pos >= len(xml) {
+			panic(r.error(fmt.Sprintf("element <%s> not closed", unquoted(open[len(open)-1].qualified)), r.pos))
+		}
+		c := xml[r.pos]
+		switch {
+		case c != '<':
+			switch {
+			case c == '&':
+				text = append(text, r.reference()...)
+			case c == 0x0d:
+				// XML 2.11: a line break is one line feed.
+				text = append(text, '\n')
+				if r.unit(r.pos+1) == 0x0a {
+					r.pos += 2
+				} else {
+					r.pos++
+				}
+			case c < 0x20 && c != 0x09 && c != 0x0a || c == 0xfffe || c == 0xffff:
+				panic(r.error("character not allowed", r.pos))
+			default:
+				text = append(text, c)
+				r.pos++
+			}
+		case r.startsWith("<!--"):
+			r.pos += 4
+			r.skipTo("-->", "comment")
+		case r.startsWith("<![CDATA["):
+			r.pos += 9
+			section := r.skipTo("]]>", "CDATA section")
+			for i := 0; i < len(section); i++ {
+				if section[i] != 0x0d {
+					text = append(text, section[i])
+					continue
+				}
+				text = append(text, '\n')
+				if i+1 < len(section) && section[i+1] == 0x0a {
+					i++
+				}
+			}
+		case r.startsWith("<?"):
+			r.pos += 2
+			r.skipTo("?>", "processing instruction")
+		case r.startsWith("</"):
+			at := r.pos
+			r.pos += 2
+			qualified := r.name()
+			r.skipSpace()
+			if r.unit(r.pos) != '>' {
+				panic(r.error(`">" expected`, r.pos))
+			}
+			r.pos++
+			top := open[len(open)-1]
+			if qualified != top.qualified {
+				panic(r.error(fmt.Sprintf("</%s> expected, found </%s>", unquoted(top.qualified), unquoted(qualified)), at))
+			}
+			flush()
+			open = open[:len(open)-1]
+		default:
+			r.pos++
+			line, position := r.where(r.pos)
+			qualified := r.name()
+			element := &xmlElement{name: qualified[strings.LastIndexByte(qualified, ':')+1:], line: line, position: position}
+			empty := r.attributes()
+			if root == nil {
+				root = element
+			} else {
+				flush()
+				top := open[len(open)-1].element
+				top.children = append(top.children, xmlChild{element: element})
+			}
+			if !empty {
+				open = append(open, opened{element, qualified})
+			}
+		}
+		if len(open) == 0 {
+			break
+		}
+	}
+	r.misc()
+	if r.pos < len(xml) {
+		panic(r.error("text after the element", r.pos))
+	}
+	return root
+}
+
+// attributes passes over the attributes of a start tag, up to its end. True if the tag is of an
+// empty element.
+func (r *xmlReader) attributes() bool {
+	for {
+		before := r.pos
+		r.skipSpace()
+		if r.startsWith("/>") {
+			r.pos += 2
+			return true
+		}
+		if r.unit(r.pos) == '>' && r.pos < len(r.xml) {
+			r.pos++
+			return false
+		}
+		if r.pos == before {
+			panic(r.error(`white space, ">" or "/>" expected`, r.pos))
+		}
+		r.name()
+		r.skipSpace()
+		if r.unit(r.pos) != '=' {
+			panic(r.error(`"=" expected`, r.pos))
+		}
+		r.pos++
+		r.skipSpace()
+		quote := r.unit(r.pos)
+		if quote != '"' && quote != '\'' {
+			panic(r.error("a quoted value expected", r.pos))
+		}
+		end := -1
+		for i := r.pos + 1; i < len(r.xml); i++ {
+			if r.xml[i] == quote {
+				end = i
+				break
+			}
+		}
+		if end < 0 {
+			panic(r.error("attribute value not closed", r.pos))
+		}
+		for _, c := range r.xml[r.pos+1 : end] {
+			if c == '<' {
+				panic(r.error("attribute value not closed", r.pos))
+			}
+		}
+		r.pos = end + 1
+	}
+}
+
+// reference reads "&name;", "&#n;" or "&#xn;".
+func (r *xmlReader) reference() []uint16 {
+	end := r.indexOf(";", r.pos)
+	name := ""
+	if end >= 0 && end-r.pos <= 12 {
+		name = stringOfUnits(r.xml[r.pos+1 : end])
+	}
+	code := -1
+	switch name {
+	case "amp":
+		code = '&'
+	case "lt":
+		code = '<'
+	case "gt":
+		code = '>'
+	case "quot":
+		code = '"'
+	case "apos":
+		code = '\''
+	default:
+		hex := strings.HasPrefix(name, "#x")
+		digits := ""
+		if hex {
+			digits = name[2:]
+		} else if strings.HasPrefix(name, "#") {
+			digits = name[1:]
+		}
+		numberBase := 10
+		if hex {
+			numberBase = 16
+		}
+		if len(digits) > 0 {
+			code = 0
+		}
+		for i := 0; i < len(digits) && code >= 0; i++ {
+			digit, ok := tryNumber(digits[i:i+1], numberBase)
+			if !ok {
+				code = -1
+			} else {
+				code = code*numberBase + digit
+			}
+		}
+		allowed := code == 0x09 || code == 0x0a || code == 0x0d || code >= 0x20 && code <= 0xd7ff ||
+			code >= 0xe000 && code <= 0xfffd || code >= 0x10000 && code <= 0x10ffff
+		if !allowed {
+			code = -1
+		}
+	}
+	if code < 0 {
+		panic(r.error("reference not allowed", r.pos))
+	}
+	r.pos = end + 1
+	return utf16.Encode([]rune{rune(code)})
+}
+
+// ---------------------------------------------------------------
+// Names.
+// ---------------------------------------------------------------
+
+// xmlNameOfNamed gives the element name of a component: its name. The one component of a type
+// that has none (1988) can't be an element without a name: it is named after its type, as a value
+// that stands alone.
+func xmlNameOfNamed(name string, t *Type) string {
+	if name != "" {
+		return name
+	}
+	return xmlNameOf(t)
+}
+
+// xmlNameOf gives the element name of a type (X.693 8.1 and X.680 table 5): the name of the type
+// it is or refers to, or the name of the built-in type, with an underscore for the space.
+func xmlNameOf(given *Type) string {
+	if given.Name != "" {
+		return given.Name
+	}
+	if given.Kind == KindReference && given.ReferenceName != "" && given.Target != nil && given.Target.Name != "" {
+		return given.Target.Name
+	}
+	t := given
+	if given.Kind == KindReference {
+		if resolved := given.Resolve(); resolved != nil {
+			t = resolved
+		}
+	}
+	switch t.Kind {
+	case KindBoolean:
+		return "BOOLEAN"
+	case KindInteger:
+		return "INTEGER"
+	case KindEnumerated:
+		return "ENUMERATED"
+	case KindReal:
+		return "REAL"
+	case KindNull:
+		return "NULL"
+	case KindBitString:
+		return "BIT_STRING"
+	case KindOctetString:
+		return "OCTET_STRING"
+	case KindObjectIdentifier:
+		return "OBJECT_IDENTIFIER"
+	case KindRelativeOID:
+		return "RELATIVE_OID"
+	case KindSequence:
+		return "SEQUENCE"
+	case KindSet:
+		return "SET"
+	case KindSequenceOf:
+		return "SEQUENCE_OF"
+	case KindSetOf:
+		return "SET_OF"
+	case KindChoice:
+		return "CHOICE"
+	case KindCharacterString, KindTime:
+		switch t.UniversalType {
+		case TypeUTF8String:
+			return "UTF8String"
+		case TypeBMPString:
+			return "BMPString"
+		case TypeUTCTime:
+			return "UTCTime"
+		case TypeDate:
+			return "DATE"
+		case TypeTimeOfDay:
+			return "TIME_OF_DAY"
+		case TypeDateTime:
+			return "DATE_TIME"
+		case TypeDuration:
+			return "DURATION"
+		case TypeTime:
+			return "TIME"
+		case NoUniversalType:
+			return "STRING"
+		}
+		return t.UniversalType.String()
+	case KindAny:
+		return "ANY"
+	}
+	return "OPEN_TYPE"
+}
+
+// itemIsItsOwnElement: X.693 8.3.2, in a SEQUENCE OF or SET OF, a BOOLEAN, an ENUMERATED, a NULL
+// and a CHOICE have no element of their own: their value already is one (true, an item, NULL, the
+// alternative).
+func itemIsItsOwnElement(itemType *Type) bool {
+	resolved := itemType.Resolve()
+	if resolved == nil {
+		return false
+	}
+	switch resolved.Kind {
+	case KindBoolean, KindEnumerated, KindNull, KindChoice:
+		return true
+	}
+	return false
+}
+
+// ---------------------------------------------------------------
+// Writer.
+// ---------------------------------------------------------------
+
+func xmlText(text string) string {
+	var out strings.Builder
+	for _, c := range text {
+		switch c {
+		case '&':
+			out.WriteString("&amp;")
+		case '<':
+			out.WriteString("&lt;")
+		case '>':
+			out.WriteString("&gt;")
+		case '\r':
+			// Kept as it is by a reader only if written this way.
+			out.WriteString("&#13;")
+		default:
+			if c < 0x20 && c != '\t' && c != '\n' || c == 0xfffe || c == 0xffff {
+				panic(textFailure{valueErrorf("Character U+%04X can't be written in XML.", c)})
+			}
+			out.WriteRune(c)
+		}
+	}
+	return out.String()
+}
+
+func xmlIndent(indented bool, level int) string {
+	if !indented {
+		return ""
+	}
+	return "\n" + strings.Repeat(" ", level*2)
+}
+
+// writeXMLElement writes <name>value</name>, or <name/> for a value without contents.
+func writeXMLElement(name string, e *Element, indented bool, level int) string {
+	contents, nested := writeXMLValue(e, indented, level+1)
+	if contents == "" {
+		return "<" + name + "/>"
+	}
+	end := ""
+	if nested {
+		end = xmlIndent(indented, level)
+	}
+	return "<" + name + ">" + contents + end + "</" + name + ">"
+}
+
+// writeXMLValue gives the contents of an element, and whether they are elements on lines of their
+// own.
+func writeXMLValue(e *Element, indented bool, level int) (string, bool) {
+	kind := e.Kind()
+	switch kind {
+	case KindSequence, KindSet:
+		var out strings.Builder
+		any := false
+		for _, field := range e.fields {
+			if field.isDefault {
+				continue
+			}
+			out.WriteString(xmlIndent(indented, level))
+			out.WriteString(writeXMLElement(xmlNameOfNamed(field.name, field.typ), field, indented, level))
+			any = true
+		}
+		return out.String(), any
+	case KindSequenceOf, KindSetOf:
+		list := e.definition
+		own, itemName := false, ""
+		if list != nil {
+			own, itemName = itemIsItsOwnElement(list.ElementType), list.ElementName
+		}
+		var out strings.Builder
+		for _, item := range e.items {
+			// The alternative of a CHOICE starts its own line.
+			if !(own && item.Kind() == KindChoice) {
+				out.WriteString(xmlIndent(indented, level))
+			}
+			switch {
+			case own && item.Kind() == KindNull:
+				out.WriteString("<NULL/>") // alone, a NULL has no contents to stand for it
+			case own:
+				contents, _ := writeXMLValue(item, indented, level)
+				out.WriteString(contents)
+			case itemName != "":
+				out.WriteString(writeXMLElement(itemName, item, indented, level))
+			default:
+				out.WriteString(writeXMLElement(xmlNameOf(item.typ), item, indented, level))
+			}
+		}
+		return out.String(), len(e.items) > 0
+	case KindBoolean:
+		if read(e.Boolean()) {
+			return "<true/>", false
+		}
+		return "<false/>", false
+	case KindInteger, KindEnumerated:
+		// A named number or an item, as an empty element (X.680 19.9); any other value as a number.
+		if e.namedValue != "" {
+			return "<" + e.namedValue + "/>", false
+		}
+		return read(e.Integer()).String(), false
+	case KindNull:
+		return "", false
+	case KindReal:
+		real := read(e.Real())
+		switch {
+		case math.IsNaN(real):
+			return "<NOT-A-NUMBER/>", false
+		case math.IsInf(real, 1):
+			return "<PLUS-INFINITY/>", false
+		case math.IsInf(real, -1):
+			return "<MINUS-INFINITY/>", false
+		case real == 0 && math.Signbit(real):
+			return "-0", false
+		}
+		return realText(real), false
+	case KindBitString:
+		return read(e.Bits()).String(), false
+	case KindObjectIdentifier, KindRelativeOID:
+		return read(e.ObjectIdentifier()), false
+	case KindCharacterString, KindTime:
+		return xmlText(read(e.Text())), false
+	}
+	if kind == KindChoice && e.hasChoice && e.chosen != nil {
+		return xmlIndent(indented, level) + writeXMLElement(xmlNameOfNamed(e.choice, e.chosen.typ), e.chosen, indented, level), true
+	}
+	if kind == KindOctetString && e.definedValue == nil {
+		return compactHex(read(e.Bytes())), false
+	}
+	if (kind == KindOctetString || kind == KindAny || kind == KindOpenType) && e.definedValue != nil {
+		// OCTET STRING (CONTAINING Type), and an ANY or open type whose type was found: the value,
+		// as an element.
+		inner := e.definedValue
+		return xmlIndent(indented, level) + writeXMLElement(xmlNameOf(inner.typ), inner, indented, level), true
+	}
+	// No type to write it with: the BER encoding of the value, as hexadecimal digits.
+	return berOf(untypedNode(e)), false
+}
+
+// ---------------------------------------------------------------
+// From XML to the values Encode takes.
+// ---------------------------------------------------------------
+
+func xmlError(at *xmlElement, path, message string) *ParseError {
+	return &ParseError{msg: fmt.Sprintf("%s: %s (line %d, position %d).", path, message, at.line, at.position)}
+}
+
+// isTextSpace reports what the other MiniBer libraries take for white space.
+func isTextSpace(c rune) bool {
+	return (c >= 0x09 && c <= 0x0d) || c == 0x20 || c == 0x85 || c == 0xa0 || c == 0x1680 ||
+		(c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+func trimText(text string) string { return strings.TrimFunc(text, isTextSpace) }
+
+// xmlTextOf gives the text of an element that holds no elements, without the white space around
+// it.
+func xmlTextOf(element *xmlElement, path, what string) string {
+	if element.hasElements() {
+		panic(xmlError(element, path, what+" expected, found elements"))
+	}
+	return trimText(element.value())
+}
+
+// onlyChild gives the single element inside an element, or nil if it holds only text.
+func onlyChild(element *xmlElement, path string) *xmlElement {
+	var only *xmlElement
+	for _, child := range element.elements() {
+		if only != nil {
+			panic(xmlError(child, path, "one element expected, found more"))
+		}
+		only = child
+	}
+	if only != nil {
+		for _, c := range element.children {
+			if c.element == nil && trimText(c.text) != "" {
+				panic(xmlError(element, path, "an element or text expected, found both"))
+			}
+		}
+	}
+	return only
+}
+
+// nameOrText gives the name of the single element inside, or the text without the white space
+// around it.
+func nameOrText(element *xmlElement, path string) string {
+	if only := onlyChild(element, path); only != nil {
+		return only.name
+	}
+	return trimText(element.value())
+}
+
+func xmlHex(element *xmlElement, path string) []byte {
+	var hex []rune
+	for _, c := range xmlTextOf(element, path, "hexadecimal digits") {
+		if !isTextSpace(c) {
+			hex = append(hex, c)
+		}
+	}
+	if len(hex)%2 != 0 {
+		panic(xmlError(element, path, "an even number of hexadecimal digits expected"))
+	}
+	octets := make([]byte, len(hex)/2)
+	for i := range octets {
+		octet := 0
+		for k := 0; k < 2; k++ {
+			c := hex[i*2+k]
+			digit := -1
+			switch {
+			case c >= '0' && c <= '9':
+				digit = int(c - '0')
+			case c >= 'a' && c <= 'f':
+				digit = int(c-'a') + 10
+			case c >= 'A' && c <= 'F':
+				digit = int(c-'A') + 10
+			}
+			if digit < 0 {
+				panic(xmlError(element, path, "hexadecimal digits expected"))
+			}
+			octet = octet*16 + digit
+		}
+		octets[i] = byte(octet)
+	}
+	return octets
+}
+
+func digitsFrom(text string, start int) int {
+	pos := start
+	for pos < len(text) && text[pos] >= '0' && text[pos] <= '9' {
+		pos++
+	}
+	return pos
+}
+
+func hasSign(text string) bool { return strings.HasPrefix(text, "-") || strings.HasPrefix(text, "+") }
+
+func xmlInteger(element *xmlElement, text, path string) *big.Int {
+	// At most 4096 digits: parsing is not linear.
+	start := 0
+	if hasSign(text) {
+		start = 1
+	}
+	if text == "" || len(text) > 4096 || start == len(text) || digitsFrom(text, start) != len(text) {
+		panic(xmlError(element, path, "an integer expected"))
+	}
+	value, ok := new(big.Int).SetString(text, 10)
+	if !ok {
+		panic(xmlError(element, path, "an integer expected"))
+	}
+	return value
+}
+
+// xmlNumber reads a number as .NET reads one: a sign, digits with a point, an exponent. False if
+// it is not one.
+func xmlNumber(text string) (float64, bool) {
+	switch text {
+	case "Infinity", "+Infinity":
+		return math.Inf(1), true
+	case "-Infinity":
+		return math.Inf(-1), true
+	}
+	pos := 0
+	if hasSign(text) {
+		pos = 1
+	}
+	whole := digitsFrom(text, pos)
+	digits := whole - pos
+	pos = whole
+	if pos < len(text) && text[pos] == '.' {
+		fraction := digitsFrom(text, pos+1)
+		digits += fraction - pos - 1
+		pos = fraction
+	}
+	if digits == 0 {
+		return 0, false
+	}
+	if pos < len(text) && (text[pos] == 'e' || text[pos] == 'E') {
+		pos++
+		if pos < len(text) && (text[pos] == '-' || text[pos] == '+') {
+			pos++
+		}
+		exponent := digitsFrom(text, pos)
+		if exponent == pos {
+			return 0, false
+		}
+		pos = exponent
+	}
+	if pos != len(text) {
+		return 0, false
+	}
+	value, _ := strconv.ParseFloat(text, 64) // out of range is an infinity, as elsewhere
+	return value, true
+}
+
+type xmlToValues struct {
+	schema *Schema
+	// The SEQUENCE and SET values being read, the innermost last, each with the components read
+	// so far.
+	reading []buildFrame
+}
+
+// read gives the value Encode takes for the type, from the contents of its element.
+func (x *xmlToValues) read(element *xmlElement, position *Type, path string, depth int) any {
+	if depth > maxTextDepth {
+		panic(xmlError(element, path, fmt.Sprintf("more than %d levels of nesting", maxTextDepth)))
+	}
+	t := resolveForText(position, path)
+	kind := KindOpenType
+	if t != nil {
+		kind = t.Kind
+	}
+	switch kind {
+	case KindSequence, KindSet:
+		return x.fields(element, t, path, depth)
+	case KindSequenceOf, KindSetOf:
+		own := itemIsItsOwnElement(t.ElementType)
+		items := []any{}
+		for _, child := range element.elements() {
+			itemPath := fmt.Sprintf("%s[%d]", path, len(items))
+			if own {
+				items = append(items, x.item(child, t.ElementType, itemPath, depth+1))
+			} else {
+				items = append(items, x.read(child, t.ElementType, itemPath, depth+1))
+			}
+		}
+		return items
+	case KindChoice:
+		chosen := onlyChild(element, path)
+		if chosen == nil {
+			panic(xmlError(element, path, "the element of an alternative expected"))
+		}
+		return x.item(chosen, t, path, depth)
+	case KindBoolean:
+		// <true/> and <false/>; the text "true" and "false" of later editions is read too.
+		switch nameOrText(element, path) {
+		case "true", "1":
+			return true
+		case "false", "0":
+			return false
+		}
+		panic(xmlError(element, path, "<true/> or <false/> expected"))
+	case KindInteger:
+		// A number, or the name of a named number as an empty element.
+		if named := onlyChild(element, path); named != nil {
+			return named.name
+		}
+		return xmlInteger(element, trimText(element.value()), path)
+	case KindEnumerated:
+		// The item as an empty element, or as text; a number for an item of a later version.
+		item := nameOrText(element, path)
+		if item != "" && (isDigitUnit(firstUnit(item)) || strings.HasPrefix(item, "-")) {
+			return xmlInteger(element, item, path)
+		}
+		return item
+	case KindNull:
+		// Empty; <NULL/> inside it is read too.
+		if trimText(element.value()) != "" {
+			panic(xmlError(element, path, "an empty element expected"))
+		}
+		for _, c := range element.elements() {
+			if c.name != "NULL" {
+				panic(xmlError(element, path, "an empty element expected"))
+			}
+		}
+		return nil
+	case KindReal:
+		real := nameOrText(element, path)
+		switch real {
+		case "PLUS-INFINITY", "INF":
+			return math.Inf(1)
+		case "MINUS-INFINITY", "-INF":
+			return math.Inf(-1)
+		case "NOT-A-NUMBER", "NaN":
+			return math.NaN()
+		case "-0":
+			return math.Copysign(0, -1)
+		}
+		if len(utf16.Encode([]rune(real))) <= 400 {
+			if number, ok := xmlNumber(real); ok {
+				return number
+			}
+		}
+		panic(xmlError(element, path, "a number expected"))
+	case KindBitString:
+		if element.hasElements() {
+			// Named bits, as empty elements: the bits that are set.
+			names := []string{}
+			for _, c := range element.elements() {
+				names = append(names, c.name)
+			}
+			return names
+		}
+		var bits []bool
+		for _, c := range element.value() {
+			if isTextSpace(c) {
+				continue
+			}
+			if c != '0' && c != '1' {
+				panic(xmlError(element, path, "binary digits expected"))
+			}
+			bits = append(bits, c == '1')
+		}
+		octets := make([]byte, (len(bits)+7)>>3)
+		for i, set := range bits {
+			if set {
+				octets[i>>3] |= 0x80 >> (i % 8)
+			}
+		}
+		return BitString{octets, len(octets)*8 - len(bits)}
+	case KindOctetString:
+		if element.hasElements() {
+			if inside := plainContained(position); inside != nil {
+				// OCTET STRING (CONTAINING Type): the value in it, as an element.
+				return x.ofFound(element, inside, position, path, depth, true)
+			}
+		}
+		return xmlHex(element, path)
+	case KindObjectIdentifier, KindRelativeOID, KindTime:
+		return xmlTextOf(element, path, "text")
+	case KindCharacterString:
+		// Every character counts, white space included.
+		if element.hasElements() {
+			panic(xmlError(element, path, "text expected, found elements"))
+		}
+		return element.value()
+	}
+	// ANY, open types, types of modules not given: the BER encoding, as hexadecimal digits.
+	return xmlHex(element, path)
+}
+
+func (x *xmlToValues) fields(element *xmlElement, t *Type, path string, depth int) map[string]any {
+	fields := map[string]any{}
+	x.reading = append(x.reading, buildFrame{t, fields})
+	defer func() { x.reading = x.reading[:len(x.reading)-1] }()
+	type later struct {
+		component *Component
+		child     *xmlElement
+	}
+	var fromTable []later
+	for _, child := range element.elements() {
+		name := child.name
+		var component *Component
+		for _, c := range t.Components {
+			if xmlNameOfNamed(c.Name, c.Type) == name {
+				component = c
+				break
+			}
+		}
+		if component == nil {
+			// A component of a later version of an extensible type: nothing to read it with.
+			if t.IsExtensible {
+				continue
+			}
+			panic(xmlError(child, path, fmt.Sprintf("<%s> is not a component of %v", unquoted(name), t)))
+		}
+		_, repeated := fields[component.Name]
+		for _, one := range fromTable {
+			repeated = repeated || one.component == component
+		}
+		if repeated {
+			panic(xmlError(child, path, "<"+name+"> is repeated"))
+		}
+		if open, _ := tableOfComponent(component.Type); open != nil {
+			// Its type is said by another component: read after the others.
+			fromTable = append(fromTable, later{component, child})
+			continue
+		}
+		fields[component.Name] = x.read(child, component.Type, path+"."+name, depth+1)
+	}
+	for _, one := range fromTable {
+		open, shape := tableOfComponent(one.component.Type)
+		found, _ := typeFromTable(open, func(reference *atReference) identified { return identifyIn(x.reading, reference) })
+		childPath := path + "." + one.component.Name
+		if shape == tableItems && found != nil {
+			elementType := one.component.Type.Resolve().ElementType
+			items := []any{}
+			for i, item := range one.child.elements() {
+				items = append(items, x.ofFound(item, found, elementType, fmt.Sprintf("%s[%d]", childPath, i), depth+2, false))
+			}
+			fields[one.component.Name] = items
+		} else {
+			if shape == tableItems {
+				found = nil
+			}
+			fields[one.component.Name] = x.ofFound(one.child, found, one.component.Type, childPath, depth+1, shape == tableContents)
+		}
+	}
+	return fields
+}
+
+// ofFound reads a value whose type was found: the element inside, read with that type. Without a
+// type, or with digits in place of an element, the hexadecimal digits of an encoding, as the
+// position says.
+func (x *xmlToValues) ofFound(element *xmlElement, found, position *Type, path string, depth int, contents bool) any {
+	var inner *xmlElement
+	if found != nil && element.hasElements() {
+		inner = onlyChild(element, path)
+	}
+	if found == nil || inner == nil {
+		if found != nil && contents {
+			return xmlHex(element, path)
+		}
+		return x.read(element, position, path, depth)
+	}
+	node := nodeFromText(x.schema, found, x.read(inner, found, path, depth+1), path, "XML")
+	if contents {
+		return derFromText(node, "XML")
+	}
+	return node
+}
+
+// item reads a value that is its own element: an item of a SEQUENCE OF BOOLEAN, ENUMERATED, NULL
+// or CHOICE, and the alternative of a CHOICE.
+func (x *xmlToValues) item(element *xmlElement, itemType *Type, path string, depth int) any {
+	t := itemType.Resolve()
+	name := element.name
+	kind := KindOpenType
+	if t != nil {
+		kind = t.Kind
+	}
+	switch kind {
+	case KindBoolean:
+		switch name {
+		case "true":
+			return true
+		case "false":
+			return false
+		}
+		panic(xmlError(element, path, "<true/> or <false/> expected"))
+	case KindEnumerated:
+		return name
+	case KindNull:
+		if name != "NULL" {
+			panic(xmlError(element, path, "<NULL/> expected"))
+		}
+		return nil
+	case KindChoice:
+		for _, c := range t.Components {
+			if xmlNameOfNamed(c.Name, c.Type) == name {
+				return &Choice{c.Name, x.read(element, c.Type, path+"."+c.Name, depth+1)}
+			}
+		}
+		panic(xmlError(element, path, fmt.Sprintf("<%s> is not an alternative of %v", unquoted(name), t)))
+	}
+	return x.read(element, itemType, path, depth)
+}
+
+// ---------------------------------------------------------------
+// What Schema offers.
+// ---------------------------------------------------------------
+
+// ToXML writes an element as XML, with the basic XML Encoding Rules (X.693); indented, on several
+// lines. Components that have their DEFAULT value are not written.
+func (s *Schema) ToXML(element *Element, indented bool) (text string, err error) {
+	if element == nil || element.typ == nil {
+		return "", valueErrorf("There is no element to write.")
+	}
+	if err := writing(func() { text = writeXMLElement(xmlNameOf(element.typ), element, indented, 0) }); err != nil {
+		return "", err
+	}
+	return text, nil
+}
+
+// FromXML reads a value of a type from its XML: the error is a *ParseError for a text that is not
+// valid XML or not a value of the type. Of the options, CheckConstraints is the one that counts.
+func (d SchemaDecoder) FromXML(xml string, t *Type) (*Element, error) {
+	if d.Schema == nil || t == nil {
+		return nil, valueErrorf("The schema and the type must be given.")
+	}
+	var value any
+	if failure := catchParse(func() {
+		root := parseXML(xml)
+		name := xmlNameOf(t)
+		if root.name != name {
+			panic(xmlError(root, name, fmt.Sprintf("element <%s> expected, found <%s>", name, unquoted(root.name))))
+		}
+		value = (&xmlToValues{schema: d.Schema}).read(root, t, name, 1)
+	}); failure != nil {
+		return nil, failure
+	}
+	return elementFromText(d.Schema, t, value, d.Options, "XML")
+}
+
+// FromXML reads a value of the type with that name from its XML.
+func (s *Schema) FromXML(xml, typeName string, options DecodeOptions) (*Element, error) {
+	t, err := s.Type(typeName)
+	if err != nil {
+		return nil, err
+	}
+	return SchemaDecoder{Schema: s, Options: options}.FromXML(xml, t)
+}

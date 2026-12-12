@@ -1,6 +1,7 @@
 package miniber
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -53,7 +54,15 @@ func rawNode(value any, path, why string) *Node {
 		}
 	case []byte:
 		nodes, err := Decode(given, 0)
-		if err != nil || nodes.Len() != 1 {
+		if err != nil {
+			// Bytes that are not an encoding: the error of the data, as it is.
+			var failure *ParseError
+			if errors.As(err, &failure) {
+				panic(failure)
+			}
+			panic(&ValueError{msg: path + ": " + err.Error()})
+		}
+		if nodes.Len() != 1 {
 			panic(&ValueError{msg: path + ": the bytes must hold exactly one encoded value."})
 		}
 		return nodes.At(0)
@@ -300,9 +309,14 @@ type valueBuilder struct {
 
 func newValueBuilder(schema *Schema) *valueBuilder { return &valueBuilder{schema: schema} }
 
-// buildNode builds the node of a value; the error says what is not a value of the type.
+// buildNode builds the node of a value; the error says what is not a value of the type: a
+// *ValueError, or a *ParseError for bytes given as an encoding that are not one.
 func (b *valueBuilder) buildNode(position *Type, value any, path string) (node *Node, err error) {
-	if failure := catchValue(func() { node = b.build(position, value, path) }); failure != nil {
+	var failure *ValueError
+	if parse := catchParse(func() { failure = catchValue(func() { node = b.build(position, value, path) }) }); parse != nil {
+		return nil, parse
+	}
+	if failure != nil {
 		return nil, failure
 	}
 	return node, nil

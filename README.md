@@ -1,7 +1,8 @@
 # MiniBer for Go
 
 ASN.1 data in BER, DER and CER (X.690) as a tree of nodes you can walk, read, build and write, and,
-with the ASN.1 modules that describe it, as values with the names and the types the modules give.
+with the ASN.1 modules that describe it, as values with the names and the types the modules give,
+which can be written and read as JSON (X.697) and as XML (X.693) too.
 
 It is the Go version of [MiniBer](https://github.com/spallaro/MiniBer), the library for .NET and
 for JavaScript and TypeScript. The three are checked against the same cases: they give the same
@@ -11,7 +12,7 @@ message.
 **In development.** What is here: the nodes (decoding, reading values, building, encoding with
 BER, DER and CER, the strict rules of DER and CER), and the ASN.1 modules (types, values, classes,
 objects and object sets, parameterized definitions, constraints, decoding and encoding with a
-type). What is not here yet: JSON and XML, generated code.
+type), JSON and XML. What is not here yet: generated code.
 
 No dependencies beyond the standard library. Go 1.23 or later.
 
@@ -98,6 +99,28 @@ component (`ATTRIBUTE.&Type({Known}{@type})`), and so are the contents of an
 `miniber.SchemaDecoder` takes a table of types. A parsed schema can be used by several goroutines
 at once.
 
+## JSON and XML
+
+```go
+json, err := schema.ToJSON(order, false)
+// {"number":7,"customer":"Ada","items":[{"name":"pen","quantity":3}]}
+xml, err := schema.ToXML(order, true) // on several lines
+// <Order>
+//   <number>7</number>
+//   ...
+
+same, err := schema.FromJSON(json, "Order", miniber.CheckConstraints)
+data, err = schema.EncodeElement(same, miniber.DER) // the bytes it was decoded from
+```
+
+JSON is that of the JSON Encoding Rules (X.697), XML that of the basic XML Encoding Rules (X.693).
+Components that have their DEFAULT value are not written. `schema.ElementOf` gives the element of
+a value given as plain Go values, to write it without encoding it first.
+
+The readers are of the library: numbers of any size are kept exact, an error tells the position
+(for XML, the line too), nesting is followed for 64 levels, and XML is read without DTD and
+without entities other than the five of XML and the character references.
+
 ## Options and limits
 
 ```go
@@ -113,8 +136,8 @@ valid.
 
 ## Errors
 
-- `*miniber.ParseError`: the data is not valid. `miniber.ErrUnexpectedEnd` is the one of data that
-  ends before a node does.
+- `*miniber.ParseError`: the data is not valid, or a JSON or XML text is not.
+  `miniber.ErrUnexpectedEnd` is the one of data that ends before a node does.
 - `*miniber.ValueError`: a value can't be made into a node, or the arguments are not valid.
 - `*miniber.SchemaError`: a module is not valid ASN.1; it has the line and the column.
 

@@ -3,10 +3,8 @@ package miniber
 // testdata/SchemaVectors.txt holds ASN.1 modules to read and data to decode with them, each
 // followed by what the MiniBer library for .NET makes of it: types, values, classes, objects,
 // decoded values, encodings, errors. Here the same is made of them with this library and compared,
-// line by line: the libraries are proven to behave the same.
-//
-// The file also holds the values as JSON and as XML, and the cases that read those: they are not
-// compared yet.
+// line by line: the libraries are proven to behave the same. That goes for the values as JSON and
+// as XML too, written and read.
 
 import (
 	"bytes"
@@ -37,7 +35,6 @@ func TestSchemaVectors(t *testing.T) {
 		}
 		var actual []string
 		start := i
-		isValue := false
 		switch {
 		case strings.HasPrefix(line, "> schema "):
 			schema, actual = schemaCase(func() ([]string, error) { return sources(line[9:]) })
@@ -58,19 +55,21 @@ func TestSchemaVectors(t *testing.T) {
 			} else if data, err = hex.DecodeString(strings.Join(parts[4:], "")); err != nil {
 				t.Fatalf("line %d: %v", i+1, err)
 			}
-			actual = decodeSchemaCase(schema, vectorOptions(parts[2]), parts[3], data)
-			isValue = true
+			actual = decodeSchemaCase(schema, vectorOptions(parts[2]), parts[3], data, parts[1] != "file")
+		case strings.HasPrefix(line, "> json "), strings.HasPrefix(line, "> xml "):
+			parts := strings.Split(line, " ")
+			text := ""
+			if len(parts) > 4 {
+				text = strings.Join(parts[4:], " ")
+			}
+			actual = textCase(schema, parts[1] == "json", vectorOptions(parts[2]), parts[3], text)
 		default:
-			continue // JSON and XML
+			continue
 		}
 		cases++
-		// What the file expects of the case: the lines up to the next case or comment; of a
-		// value, those before its JSON.
+		// What the file expects of the case: the lines up to the next case or comment.
 		var expected []string
 		for k := i + 1; k < len(lines) && !strings.HasPrefix(lines[k], "> ") && !strings.HasPrefix(lines[k], "#"); k++ {
-			if isValue && strings.HasPrefix(lines[k], "json: ") {
-				break
-			}
 			expected = append(expected, lines[k])
 		}
 		for k := 0; k < len(expected) || k < len(actual); k++ {
@@ -152,7 +151,7 @@ func schemaCase(texts func() ([]string, error)) (*Schema, []string) {
 	return schema, output
 }
 
-func decodeSchemaCase(schema *Schema, options DecodeOptions, typeName string, data []byte) []string {
+func decodeSchemaCase(schema *Schema, options DecodeOptions, typeName string, data []byte, indented bool) []string {
 	if schema == nil {
 		return []string{"error: no schema"}
 	}
@@ -167,7 +166,88 @@ func decodeSchemaCase(schema *Schema, options DecodeOptions, typeName string, da
 		}
 		return []string{"error of another kind: " + err.Error()}
 	}
-	return written(schema, element, nil)
+	return textForms(schema, element, indented, written(schema, element, nil))
+}
+
+// textCase reads JSON or XML as a value of a type: the value, and its encodings. In an "xml" case,
+// "\n" stands for a line break.
+func textCase(schema *Schema, json bool, options DecodeOptions, typeName, text string) []string {
+	if schema == nil {
+		return []string{"error: no schema"}
+	}
+	var element *Element
+	var err error
+	if json {
+		element, err = schema.FromJSON(text, typeName, options)
+	} else {
+		element, err = schema.FromXML(strings.ReplaceAll(text, `\n`, "\n"), typeName, options)
+	}
+	if err != nil {
+		if isParseError(err) {
+			return []string{"error: " + textError(err.Error())}
+		}
+		var value *ValueError
+		if errors.As(err, &value) {
+			return []string{"error: no such type"}
+		}
+		return []string{"error of another kind: " + err.Error()}
+	}
+	return textForms(schema, element, false, written(schema, element, nil))
+}
+
+// textError cuts the messages that are not the same in the libraries: those of the XML reader (in
+// .NET, the one of the framework) and those about a value that can't be encoded, which name the
+// types of each language.
+func textError(message string) string {
+	for _, prefix := range []string{"Invalid XML: ", "Invalid JSON value: ", "Invalid XML value: "} {
+		if strings.HasPrefix(message, prefix) {
+			return prefix[:len(prefix)-2]
+		}
+	}
+	return message
+}
+
+// textForms gives the value as JSON and as XML, and what comes of reading each again.
+func textForms(schema *Schema, element *Element, indented bool, output []string) []string {
+	for _, json := range []bool{true, false} {
+		name := "xml"
+		write, read := schema.ToXML, SchemaDecoder{Schema: schema}.FromXML
+		if json {
+			name = "json"
+			write, read = schema.ToJSON, SchemaDecoder{Schema: schema}.FromJSON
+		}
+		text, err := write(element, false)
+		if err != nil {
+			output = append(output, name+": error")
+			continue
+		}
+		output = append(output, strings.Split(name+": "+text, "\n")...) // a string can hold line breaks
+		if indented {
+			long, err := write(element, true)
+			if err != nil {
+				output = append(output, "  error")
+			}
+			for _, line := range strings.Split(long, "\n") {
+				output = append(output, "  "+line)
+			}
+		}
+		back, err := read(text, element.Type())
+		if err != nil {
+			if isParseError(err) {
+				output = append(output, name+".der: error: "+textError(err.Error()))
+			} else {
+				output = append(output, name+".der: error")
+			}
+			continue
+		}
+		encoded, err := schema.EncodeElement(back, DER)
+		if err != nil {
+			output = append(output, name+".der: error")
+			continue
+		}
+		output = append(output, name+".der: "+strings.ToUpper(hex.EncodeToString(encoded)))
+	}
+	return output
 }
 
 // written gives the value in ASN.1 notation, what the notation doesn't show, and the encodings.
