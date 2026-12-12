@@ -1,0 +1,35 @@
+package miniber
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestReadmeExamples(t *testing.T) {
+	data := []byte{0x30, 0x09, 0x02, 0x01, 0x05, 0xA0, 0x04, 0x0C, 0x02, 'h', 'i'}
+	nodes, err := Decode(data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := nodes.At(0)
+	if got := fmt.Sprint(root.Tag(), root.Length(), root.Nodes().Len()); got != "[UNIVERSAL 16] 9 2" {
+		t.Error(got)
+	}
+	number, err := nodes.SearchPath(0, 0).ReadInt64()
+	text, err2 := nodes.SearchPath(0, 1, 0).ReadString()
+	if number != 5 || text != "hi" || err != nil || err2 != nil {
+		t.Error(number, text, err, err2)
+	}
+	node := NewSequence(NewObjectIdentifier("1.2.840.113549.1.1.11"), NewInt(5), NewUTF8String("hi").Explicit(ContextTag(0)))
+	if _, err := node.Encode(DER); err != nil {
+		t.Error(err)
+	}
+	for _, o := range []DecodeOptions{RequireDER, Lazy, NoCopy} {
+		if _, err := Decode(data, o); err != nil {
+			t.Error(o, err)
+		}
+	}
+	if _, err := (Decoder{MaxDepth: 16, MaxNodes: 10_000}).Decode(data); err != nil {
+		t.Error(err)
+	}
+}
