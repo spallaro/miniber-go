@@ -195,11 +195,15 @@ current with a `//go:generate` line. Types written by hand, with the same tags, 
 ## Options and limits
 
 ```go
-miniber.Decode(data, miniber.RequireDER)             // data that is not valid DER is refused
-miniber.Decode(data, miniber.Lazy)                   // inner nodes are read when they are asked for
-miniber.Decode(data, miniber.NoCopy)                 // the data is read where it is, not copied
+miniber.Decode(data, miniber.RequireDER)              // data that is not valid DER is refused
+miniber.Decode(data, miniber.Lazy)                    // inner nodes are read when they are asked for
+miniber.Decode(data, miniber.NoCopy)                  // the data is read where it is, not copied
+miniber.Decode(data, miniber.RequireDER|miniber.Lazy) // several options together
 miniber.Decoder{MaxDepth: 16, MaxNodes: 10_000}.Decode(data)
 ```
+
+The options are flags: several are given together with `|`. All can be combined, except
+`RequireDER` with `RequireCER`, which is refused with a `*miniber.ValueError`.
 
 With `Lazy`, `Node.ReadNodes` gives the inner nodes and the error of reading them, and
 `Nodes.ReadAll` reads all that is left. `Node.Nodes` gives `nil` for inner nodes that are not
