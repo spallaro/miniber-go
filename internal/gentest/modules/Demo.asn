@@ -1,0 +1,17 @@
+Demo DEFINITIONS EXPLICIT TAGS ::= BEGIN
+  Flags ::= BIT STRING { read(0), write(1), exec(2) }
+  Level ::= ENUMERATED { low(0), high(1) }
+  Rec ::= SEQUENCE { id INTEGER { first(1) }, ok BOOLEAN DEFAULT FALSE, flags Flags DEFAULT '1'B, name [0] UTF8String OPTIONAL,
+    when [1] IMPLICIT GeneralizedTime OPTIONAL, ..., extra [5] INTEGER OPTIONAL }
+  Bag ::= SET { a INTEGER, b [0] IMPLICIT OCTET STRING, ship-to BOOLEAN DEFAULT TRUE }
+  Many ::= SET OF INTEGER
+  List ::= SEQUENCE OF UTF8String
+  Text ::= PrintableString (SIZE (1..4) ^ FROM ("A".."Z"))
+  Pick ::= CHOICE { i INTEGER, s IA5String, n NULL, ... }
+  Algo ::= SEQUENCE { algorithm OBJECT IDENTIFIER, parameters ANY DEFINED BY algorithm OPTIONAL }
+  Times ::= SEQUENCE { u UTCTime, g GeneralizedTime, d DATE OPTIONAL, t TIME-OF-DAY OPTIONAL, dt DATE-TIME OPTIONAL }
+  Misc ::= SEQUENCE { level Level, real REAL OPTIONAL, oid OBJECT IDENTIFIER OPTIONAL, rel RELATIVE-OID OPTIONAL,
+    data OCTET STRING OPTIONAL, nothing NULL OPTIONAL, pick Pick OPTIONAL }
+  Boxed ::= SEQUENCE { inner OCTET STRING (CONTAINING Level) }
+  limit INTEGER ::= 42
+END

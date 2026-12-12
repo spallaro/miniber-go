@@ -10,9 +10,9 @@ nodes, the same types, the same values, the same encodings and the same errors, 
 message.
 
 **In development.** What is here: the nodes (decoding, reading values, building, encoding with
-BER, DER and CER, the strict rules of DER and CER), and the ASN.1 modules (types, values, classes,
+BER, DER and CER, the strict rules of DER and CER), the ASN.1 modules (types, values, classes,
 objects and object sets, parameterized definitions, constraints, decoding and encoding with a
-type), JSON and XML. What is not here yet: generated code.
+type), JSON and XML, and Go types generated from the modules.
 
 No dependencies beyond the standard library. Go 1.23 or later.
 
@@ -121,6 +121,77 @@ The readers are of the library: numbers of any size are kept exact, an error tel
 (for XML, the line too), nesting is followed for 64 levels, and XML is read without DTD and
 without entities other than the five of XML and the character references.
 
+## Generated Go types
+
+The command of the library writes Go for the types of ASN.1 modules: a Go type for each, and a
+`Codec` to decode and encode its values.
+
+```
+go run github.com/spallaro/miniber-go/cmd/miniber generate shop.asn --out shop
+```
+
+A file is written for each module, and `schema_asn1.go` with the modules themselves; `--package`
+names the package (default: the name of the folder), and a folder given in place of a file stands
+for its `.asn` and `.asn1` files. Modules that import from each other are given together. From
+
+```asn1
+Order ::= SEQUENCE { number INTEGER (1..99999), customer UTF8String, urgent BOOLEAN DEFAULT FALSE,
+  state ENUMERATED { open(0), shipped(1) }, pay CHOICE { cash NULL, card UTF8String },
+  lines SEQUENCE OF Line }
+```
+
+it writes
+
+```go
+type Order struct {
+	Number   int64  `miniber:"number"`
+	Customer string `miniber:"customer"`
+	// DEFAULT FALSE: nil stands for it.
+	Urgent *bool      `miniber:"urgent"`
+	State  OrderState `miniber:"state"`
+	Pay    OrderPay   `miniber:"pay"`
+	Lines  []Line     `miniber:"lines"`
+}
+
+var OrderCodec = miniber.NewLazyCodec[Order](Schema, "Shop.Order")
+```
+
+with `OrderState`, an integer type with the constants `OrderStateOpen` and `OrderStateShipped`, and
+`OrderPay`, a struct with a pointer for each alternative. It is used like this:
+
+```go
+card := "1234"
+order := shop.Order{Number: 7, Customer: "Ada", State: shop.OrderStateShipped,
+	Pay: shop.OrderPay{Card: &card}, Lines: []shop.Line{{Item: "pen"}}}
+
+data, err := shop.OrderCodec.Encode(order, miniber.DER)
+same, err := shop.OrderCodec.Decode(data, miniber.RequireDER)
+json, err := shop.OrderCodec.ToJSON(order, false)
+```
+
+How the types are written:
+
+- A SEQUENCE or SET is a struct. A component that can be absent (OPTIONAL, DEFAULT, or added in a
+  later version) is a pointer, or a slice or a `[]byte`, and nil when it is absent. Decoding gives
+  an absent DEFAULT its value.
+- A CHOICE is a struct with a pointer for each alternative: one of them is set.
+- SEQUENCE OF and SET OF are slices. A nil slice that must be there is an empty list.
+- ENUMERATED is an integer type with a constant for each item, and `String` gives the name.
+- INTEGER is an `int64` when a range constraint says that it fits one, and a `*big.Int`
+  otherwise; with `--int64`, always an `int64`, and a value that doesn't fit is an error when
+  decoding.
+- BIT STRING is a `miniber.BitString`, with a constant for the position of each named bit.
+  UTCTime and GeneralizedTime are `time.Time`, NULL is `struct{}`, ANY and open types `*miniber.Node`.
+- An extensible type keeps what it doesn't know: `UnknownExtensions`, `UnknownAlternative`.
+- Where the type of a value is found when decoding (an object set, `CONTAINING`), a field ending
+  in `Decoded` holds the value decoded with it; it is not used to encode.
+
+All the modules go in one package, because ASN.1 modules can import from each other in a circle
+and Go packages can't; a type with the same name in two modules takes the name of its module in
+front. `miniber.GenerateGo` does from code what the command does, and the files can be kept
+current with a `//go:generate` line. Types written by hand, with the same tags, work with
+`miniber.NewCodec` in the same way.
+
 ## Options and limits
 
 ```go
@@ -150,6 +221,11 @@ go test ./...
 `testdata/NodeVectors.txt` and `testdata/SchemaVectors.txt` are copies of the cases of the MiniBer
 repository, and the modules in `testdata` are those it reads. With the two repositories one beside
 the other, a test checks that the copies are the same.
+
+The test of the command writes Go for all those modules, compiles it and runs it on a certificate
+and on a signed message: it needs the `go` command, and `go test -short ./...` leaves it out.
+`internal/gentest` holds generated code that is checked to be what the generator writes now;
+`go generate ./internal/gentest` writes it again.
 
 ## License
 

@@ -1,0 +1,37 @@
+Shop DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+  shop-version INTEGER ::= 3
+  id-shop OBJECT IDENTIFIER ::= { 1 2 3 }
+  big-number INTEGER ::= 123456789012345678901234567890
+
+  Order ::= SEQUENCE {
+    number    INTEGER (1..99999),
+    customer  UTF8String,
+    urgent    BOOLEAN DEFAULT FALSE,
+    state     ENUMERATED { open(0), shipped(1), ... },
+    pay       CHOICE { cash NULL, card UTF8String, transfer SEQUENCE { iban PrintableString }, ... },
+    lines     SEQUENCE OF Line,
+    placed    GeneralizedTime OPTIONAL,
+    flags     Flags OPTIONAL,
+    serial    INTEGER OPTIONAL,
+    note      OCTET STRING OPTIONAL,
+    weight    REAL OPTIONAL,
+    ship-to   Address OPTIONAL,
+    tags      SET OF UTF8String OPTIONAL,
+    ...
+  }
+  Line ::= SEQUENCE { item UTF8String, quantity INTEGER { one(1), dozen(12) } (1..1000) DEFAULT 1 }
+  Flags ::= BIT STRING { gift(0), fragile(1) }
+  Address ::= SEQUENCE { street UTF8String, city UTF8String, country Country DEFAULT it }
+  Country ::= ENUMERATED { it(0), fr(1) }
+  Id ::= OBJECT IDENTIFIER
+  Ids ::= SEQUENCE OF Id
+  Serial ::= INTEGER
+  Small ::= INTEGER (0..255)
+  Tree ::= SEQUENCE { value Small, children SEQUENCE OF Tree }
+  Endless ::= SEQUENCE { next Endless }
+  Envelope ::= SEQUENCE { inner OCTET STRING (CONTAINING Line) }
+  Pair{T} ::= SEQUENCE { first T, second T }
+  Pairs ::= SEQUENCE { flags Pair{BOOLEAN}, names Pair{UTF8String}, more Pair{BOOLEAN} OPTIONAL }
+  Nothing ::= NULL
+  Schema ::= SEQUENCE { order-codec BOOLEAN, unknown-extensions BOOLEAN, ... }
+END

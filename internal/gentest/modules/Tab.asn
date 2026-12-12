@@ -1,0 +1,10 @@
+Tab DEFINITIONS IMPLICIT TAGS ::= BEGIN
+  ATTR ::= CLASS { &id OBJECT IDENTIFIER UNIQUE, &Type } WITH SYNTAX { TYPE &Type ID &id }
+  at-name ATTR ::= { TYPE UTF8String ID { 1 2 3 1 } }
+  at-age ATTR ::= { TYPE INTEGER (0..150) ID { 1 2 3 2 } }
+  Known ATTR ::= { at-name | at-age }
+  Attribute ::= SEQUENCE { type ATTR.&id({Known}), values SET OF ATTR.&Type({Known}{@type}) }
+  One ::= SEQUENCE { type ATTR.&id({Known}), value ATTR.&Type({Known}{@type}) }
+  Wrapped ::= SEQUENCE { type ATTR.&id({Known}), value OCTET STRING (CONTAINING ATTR.&Type({Known}{@type})) }
+  Outer ::= SEQUENCE { kind ATTR.&id({Known}), inner SEQUENCE { value ATTR.&Type({Known}{@kind}) } }
+END
