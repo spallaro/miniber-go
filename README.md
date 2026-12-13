@@ -6,8 +6,7 @@ the types the modules give, also as JSON (X.697) and as XML (X.693). Go types ca
 from the modules.
 
 It is the Go version of [MiniBer](https://github.com/spallaro/MiniBer), the library for .NET and
-for JavaScript and TypeScript. It has the same version number, and the three are checked against
-the same cases: they give the same nodes, the same values, the same encodings and the same errors.
+for JavaScript and TypeScript. The three are checked against the same cases: they give the same nodes, the same values, the same encodings and the same errors.
 
 No dependencies beyond the standard library. Go 1.23 or later.
 
