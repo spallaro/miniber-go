@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -411,4 +414,78 @@ func FuzzDecode(f *testing.F) {
 			}
 		}
 	})
+}
+
+// Nodes can be read by several goroutines at once, also those decoded with Lazy, whose inner
+// nodes are read the first time they are asked for: every goroutine is given the same ones. The
+// race detector (go test -race) is what makes this test say something.
+func TestNodesAreReadByManyGoroutines(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "SelfSigned.cer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := Decode(data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	for range expected.Descendants() {
+		total++
+	}
+	for _, options := range []DecodeOptions{0, Lazy, Lazy | RequireDER, Lazy | NoCopy} {
+		nodes, err := Decode(data, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const goroutines = 16
+		first := make([]*Nodes, goroutines)
+		var wait sync.WaitGroup
+		for i := 0; i < goroutines; i++ {
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				count := 0
+				for node := range nodes.Descendants() {
+					_ = node.Nodes().Len()
+					count++
+				}
+				if count != total {
+					t.Errorf("options %d: %d nodes, expected %d", options, count, total)
+				}
+				if err := nodes.ReadAll(); err != nil {
+					t.Error(err)
+				}
+				if encoded, err := nodes.Encode(DER); err != nil || !bytes.Equal(encoded, data) {
+					t.Errorf("options %d: encoded again: %v", options, err)
+				}
+				first[i] = nodes.At(0).Nodes()
+			}()
+		}
+		wait.Wait()
+		for i := range first {
+			if first[i] != first[0] {
+				t.Fatalf("options %d: the goroutines were given different inner nodes", options)
+			}
+		}
+	}
+}
+
+// Inner nodes that are not valid give their error to every goroutine that asks for them.
+func TestLazyErrorsAreGivenToManyGoroutines(t *testing.T) {
+	// SEQUENCE { SEQUENCE { a node that ends after its SEQUENCE does } }
+	nodes, err := Decode([]byte{0x30, 0x05, 0x30, 0x03, 0x02, 0x05, 0x01}, Lazy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wait sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			if err := nodes.ReadAll(); !errors.Is(err, ErrUnexpectedEnd) {
+				t.Errorf("got %v", err)
+			}
+		}()
+	}
+	wait.Wait()
 }

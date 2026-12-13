@@ -221,7 +221,7 @@ func checkString(node *Node, rules EncodingRules, universal UniversalType) error
 		segmentType = TypeBitString
 		total = 1
 	}
-	inner, err := node.ReadNodes()
+	inner, err := node.readLazy()
 	if err != nil {
 		return err
 	}
@@ -353,7 +353,7 @@ func checkGeneralizedTime(node *Node, rules EncodingRules) error {
 // order of their encodings. Without the schema SET and SET OF look the same, so either order is
 // accepted.
 func checkSetOrder(node *Node, rules EncodingRules, data []byte, baseOffset int) error {
-	inner, err := node.ReadNodes()
+	inner, err := node.readLazy()
 	if err != nil {
 		return err
 	}

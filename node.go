@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 )
 
 // Node is a value of the data: tag, length and contents, and the nodes inside it if it is
@@ -30,8 +31,9 @@ type Node struct {
 	contents []byte
 	inner    *Nodes
 	// For a node decoded with Lazy whose inner nodes have not been read yet: what reads them (the
-	// same for all the nodes of a decoding that are at the same depth).
-	lazy *lazyLevel
+	// same for all the nodes of a decoding that are at the same depth). It is set to nil after
+	// inner is, so that a goroutine that finds nil finds the inner nodes.
+	lazy atomic.Pointer[lazyLevel]
 	err  error
 
 	offset    int
@@ -90,15 +92,30 @@ func (n *Node) ReadNodes() (*Nodes, error) {
 	if n == nil {
 		return nil, nil
 	}
-	if n.lazy == nil {
+	level := n.lazy.Load()
+	if level == nil {
 		return n.inner, nil
 	}
-	read, err := n.lazy.readInner(n)
+	// The nodes of a decoding are read by one reader, one goroutine at a time: every goroutine
+	// is given the same inner nodes.
+	level.r.mu.Lock()
+	defer level.r.mu.Unlock()
+	return n.readLazy()
+}
+
+// readLazy is ReadNodes for the reader itself, which has the lock already or is decoding nodes
+// that nothing else has yet.
+func (n *Node) readLazy() (*Nodes, error) {
+	level := n.lazy.Load()
+	if level == nil {
+		return n.inner, nil
+	}
+	read, err := level.readInner(n)
 	if err != nil {
 		return nil, err
 	}
 	n.inner = read
-	n.lazy = nil
+	n.lazy.Store(nil)
 	return read, nil
 }
 

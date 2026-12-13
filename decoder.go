@@ -1,6 +1,9 @@
 package miniber
 
-import "bytes"
+import (
+	"bytes"
+	"sync"
+)
 
 // Decode reads the nodes of BER data (which DER and CER data is), with the default limits: a
 // nesting depth of DefaultMaxDepth, and any number of nodes.
@@ -40,7 +43,10 @@ func (d Decoder) Decode(data []byte) (*Nodes, error) {
 type reader struct {
 	data []byte
 	// With Lazy: what a node at each depth keeps to have its inner nodes read later.
-	levels     []*lazyLevel
+	levels []*lazyLevel
+	// With Lazy: held while the inner nodes of a node are read, as the reader is one for all the
+	// nodes of a decoding and they can be asked for by several goroutines.
+	mu         sync.Mutex
 	lazy       bool
 	noData     bool
 	strict     bool
@@ -208,7 +214,7 @@ func (r *reader) readNode(end, depth int) (*Node, error) {
 		if r.lazy {
 			// Read when the inner nodes are asked for: by the caller, or by a check of the strict
 			// rules that needs them (the order of a SET, the segments of a string).
-			node.lazy = r.levelAt(depth)
+			node.lazy.Store(r.levelAt(depth))
 		} else {
 			children := &Nodes{}
 			if err := r.readAll(contentsEnd, depth+1, children); err != nil {
