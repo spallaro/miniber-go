@@ -12,7 +12,7 @@ type GenerateOptions struct {
 	// Package is the name of the Go package of the files. Default: "asn1types".
 	Package string
 	// Import is the path the library is imported with. Default:
-	// "github.com/spallaro/miniber-go".
+	// "github.com/spallaro/miniber-go/v4".
 	Import string
 	// Int64 has every INTEGER written as an int64, whatever its range: a value that doesn't fit
 	// one is an error when decoding. Without it, an INTEGER is an int64 when a range constraint
@@ -56,7 +56,7 @@ func GenerateGo(texts []string, options GenerateOptions) (*GeneratedCode, error)
 		g.options.Package = "asn1types"
 	}
 	if g.options.Import == "" {
-		g.options.Import = "github.com/spallaro/miniber-go"
+		g.options.Import = "github.com/spallaro/miniber-go/v4"
 	}
 	code := g.run(texts)
 	for i := range code.Files {

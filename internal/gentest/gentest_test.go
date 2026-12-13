@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	miniber "github.com/spallaro/miniber-go"
+	miniber "github.com/spallaro/miniber-go/v4"
 )
 
 func hexOf(data []byte) string { return strings.ToUpper(hex.EncodeToString(data)) }

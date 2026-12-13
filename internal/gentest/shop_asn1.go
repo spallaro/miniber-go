@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"time"
 
-	miniber "github.com/spallaro/miniber-go"
+	miniber "github.com/spallaro/miniber-go/v4"
 )
 
 const (

@@ -94,7 +94,7 @@ import (
 	"os"
 	"testing"
 
-	miniber "github.com/spallaro/miniber-go"
+	miniber "github.com/spallaro/miniber-go/v4"
 )
 
 func read(t *testing.T, name string) []byte {
@@ -210,7 +210,7 @@ func TestGeneratedCodeCompilesAndWorks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(work, "all", "all_test.go"), []byte(generatedTest), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	module := "module generated\n\ngo 1.23\n\nrequire github.com/spallaro/miniber-go v0.0.0\n\nreplace github.com/spallaro/miniber-go => " +
+	module := "module generated\n\ngo 1.23\n\nrequire github.com/spallaro/miniber-go/v4 v4.0.0\n\nreplace github.com/spallaro/miniber-go/v4 => " +
 		filepath.ToSlash(library) + "\n"
 	if err := os.WriteFile(filepath.Join(work, "go.mod"), []byte(module), 0o644); err != nil {
 		t.Fatal(err)

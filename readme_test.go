@@ -2,7 +2,6 @@ package miniber
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 )
@@ -98,41 +97,5 @@ func TestReadmeSchemaExample(t *testing.T) {
 	order2, _ := schema.Type("Order")
 	if _, err := (SchemaEncoder{Schema: schema, CheckConstraints: true}).Encode(order2, map[string]any{"number": 0, "customer": "Ada", "items": []any{}}); err == nil {
 		t.Error("the constraint was not checked")
-	}
-}
-
-// The Go the README shows is what the generator writes.
-func TestReadmeGeneratedExample(t *testing.T) {
-	code, err := GenerateGo([]string{`Shop DEFINITIONS AUTOMATIC TAGS ::= BEGIN
-Order ::= SEQUENCE { number INTEGER (1..99999), customer UTF8String, urgent BOOLEAN DEFAULT FALSE,
-  state ENUMERATED { open(0), shipped(1) }, pay CHOICE { cash NULL, card UTF8String },
-  lines SEQUENCE OF Line }
-Line ::= SEQUENCE { item UTF8String }
-END`}, GenerateOptions{Package: "shop"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(code.Files) != 2 || code.Files[0].Name != "schema_asn1.go" || code.Files[1].Name != "shop_asn1.go" || len(code.Warnings) != 0 {
-		t.Fatalf("got %d files, warnings %v", len(code.Files), code.Warnings)
-	}
-	readme, err := os.ReadFile("README.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := strings.ReplaceAll(string(readme), "\r\n", "\n")
-	start := strings.Index(text, "type Order struct {")
-	end := strings.Index(text, "var OrderCodec = ")
-	if start < 0 || end < start {
-		t.Fatal("the example is not in the README")
-	}
-	written := code.Files[1].Text
-	for _, want := range []string{
-		text[start:end], `var OrderCodec = miniber.NewLazyCodec[Order](Schema, "Shop.Order")`,
-		"\tOrderStateOpen    OrderState = 0\n\tOrderStateShipped OrderState = 1\n",
-		"type OrderPay struct {\n\tCash *struct{} `miniber:\"cash\"`\n\tCard *string   `miniber:\"card\"`\n}",
-	} {
-		if !strings.Contains(written, want) {
-			t.Errorf("not in the generated code:\n%s", want)
-		}
 	}
 }

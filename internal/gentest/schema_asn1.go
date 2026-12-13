@@ -5,7 +5,7 @@ package gentest
 import (
 	"sync"
 
-	miniber "github.com/spallaro/miniber-go"
+	miniber "github.com/spallaro/miniber-go/v4"
 )
 
 var parseSchema = sync.OnceValue(func() *miniber.Schema {

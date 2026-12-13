@@ -3,7 +3,7 @@
 package gentest
 
 import (
-	miniber "github.com/spallaro/miniber-go"
+	miniber "github.com/spallaro/miniber-go/v4"
 )
 
 // ASN.1: Tab.Attribute ::= SEQUENCE { type ATTR.&id, values SET OF ATTR.&Type }

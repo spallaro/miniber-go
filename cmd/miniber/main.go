@@ -1,6 +1,6 @@
 // The command miniber writes Go for the types of ASN.1 modules.
 //
-//	go run github.com/spallaro/miniber-go/cmd/miniber generate <modules>... --out <folder>
+//	go run github.com/spallaro/miniber-go/v4/cmd/miniber generate <modules>... --out <folder>
 package main
 
 import (
@@ -12,7 +12,7 @@ import (
 	"sort"
 	"strings"
 
-	miniber "github.com/spallaro/miniber-go"
+	miniber "github.com/spallaro/miniber-go/v4"
 )
 
 const usage = `Usage: miniber generate <modules>... --out <folder> [--package <name>] [--import <path>] [--int64]
@@ -24,7 +24,7 @@ schema_asn1.go.
               Modules that import from each other are given together.
   --out       The folder to write the files in; it is created if it doesn't exist.
   --package   The name of the Go package. Default: the name of the folder.
-  --import    The path the library is imported with. Default: github.com/spallaro/miniber-go.
+  --import    The path the library is imported with. Default: github.com/spallaro/miniber-go/v4.
   --int64     Every INTEGER is an int64, whatever its range. Without it, an INTEGER is an int64
               when a range constraint says that it fits one, and a *big.Int otherwise.
 `
