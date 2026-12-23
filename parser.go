@@ -290,11 +290,16 @@ func (p *parser) parseAssignmentCore(start int, first *token) {
 			p.pos += 2
 			if p.peek(0).is("CLASS") {
 				var parsed *ObjectClass
-				if failure, ok := try(func() { parsed = p.parseClass(first) }).(*SchemaError); ok {
+				caught := try(func() { parsed = p.parseClass(first) })
+				if failure, ok := caught.(*SchemaError); ok {
 					// A form of class definition that is not understood: the module is still read.
 					p.syntaxHalf = 0
 					panic(&unsupportedAssignment{message: fmt.Sprintf(
 						"Information object class %s is not supported (%s): skipped.", first.text, trimEnd(failure.Error(), '.'))})
+				}
+				if caught != nil {
+					// A construct that is not supported inside the class: the assignment is skipped.
+					panic(caught)
 				}
 				if module.classes.has(first.text) || module.types.has(first.text) {
 					twice()
@@ -1579,7 +1584,12 @@ func (p *parser) parseUntaggedType() *Type {
 	case "INSTANCE":
 		p.next()
 		p.expect("OF")
-		named := p.parseUntaggedType() // the class, written as a type would be
+		// The class, written as a type would be. INSTANCE OF INSTANCE OF ... is a level each time.
+		named := func() *Type {
+			p.enter(t)
+			defer func() { p.nesting-- }()
+			return p.parseUntaggedType()
+		}()
 		if named.Kind != KindReference || named.Target != nil || named.classReference != "" {
 			// INSTANCE OF INTEGER, INSTANCE OF SEQUENCE { ... }: X.681 annex C wants a class.
 			panic(p.err(fmt.Sprintf("INSTANCE OF needs an information object class: %v is a type.", named), t))

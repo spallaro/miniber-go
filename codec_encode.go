@@ -305,6 +305,8 @@ type valueBuilder struct {
 	// The SEQUENCE and SET values being built, the innermost last: an identifying component can
 	// be of an outer one.
 	building []buildFrame
+	// Contents constraints inside contents constraints, the levels being built.
+	containedLevels int
 }
 
 func newValueBuilder(schema *Schema) *valueBuilder { return &valueBuilder{schema: schema} }
@@ -382,9 +384,12 @@ func (b *valueBuilder) body(t, position *Type, value any, path string) *Node {
 		if given, ok := value.([]byte); ok {
 			return NewOctetString(given)
 		}
-		if value != nil {
+		if value != nil && b.containedLevels < maxContainedDepth {
 			if contained := containedOf(position); contained != nil && tableOf(contained) == nil {
-				// OCTET STRING (CONTAINING Type), given the value: its DER encoding.
+				// OCTET STRING (CONTAINING Type), given the value: its DER encoding. A type can be
+				// the contents of itself: after the levels decoding reads, the octets must be given.
+				b.containedLevels++
+				defer func() { b.containedLevels-- }()
 				return NewOctetString(b.encoded(contained, value, path))
 			}
 		}

@@ -33,6 +33,7 @@ type resolver struct {
 	reportedMissingModules map[string]bool
 	expanded               map[*Type]bool
 	expanding              map[*Type]bool
+	expandDepth            int
 
 	// Every object, those written in place inside sets and other objects included.
 	allObjects []*Object
@@ -255,6 +256,9 @@ func (r *resolver) run() {
 	// 5. Value ranges of INTEGER types (needs the values).
 	everywhere(r.resolveValueRange, false, false)
 	outside(r.resolveValueRange, false)
+	// A DEFAULT value in which the component itself is absent has no end (needs the values).
+	everywhere(r.checkDefaultNesting, false, false)
+	outside(r.checkDefaultNesting, false)
 	// The text of the modules is no longer needed.
 	for _, module := range r.modules {
 		module.tokens = nil

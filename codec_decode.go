@@ -10,8 +10,14 @@ import (
 // ask for.
 const maxContainedDepth = 16
 
+// childrenOf gives the inner nodes. Those of a node decoded with Lazy are read now: contents that
+// are not valid stop the decoding with their error, as they do without the option.
 func childrenOf(n *Node) []*Node {
-	if nodes := n.Nodes(); nodes != nil {
+	nodes, err := n.ReadNodes()
+	if err != nil {
+		panic(err)
+	}
+	if nodes != nil {
 		return nodes.Slice()
 	}
 	return nil
@@ -58,6 +64,8 @@ type valueReader struct {
 	containedDepth   int
 	// The SEQUENCE and SET values being decoded, the innermost last.
 	frames []*decodeFrame
+	// The components whose DEFAULT value is being read, the innermost last.
+	defaulting []*Component
 }
 
 func (d *valueReader) decode(position *Type, node *Node, name, path string) *Element {
@@ -255,7 +263,10 @@ func (d *valueReader) decodeValue(position *Type, node *Node, name, path string)
 				panic(decodeError(path, fmt.Sprintf("expected %v, found %v", tag, n.Tag()), n))
 			}
 			if t.TagMode == ExplicitMode {
-				inner := n.Nodes()
+				inner, err := n.ReadNodes()
+				if err != nil {
+					panic(err)
+				}
 				if !n.IsConstructed() || inner.Len() != 1 {
 					panic(decodeError(path, fmt.Sprintf("the explicit tag %v must hold exactly one value", tag), n))
 				}
@@ -414,7 +425,7 @@ func (d *valueReader) decodeSequence(element *Element, t *Type, n *Node, path st
 			i++
 		case c.CanBeAbsent():
 			if c.DefaultValue != nil {
-				frame.fields = append(frame.fields, defaultElement(c, d.schema))
+				frame.fields = append(frame.fields, defaultElement(c, d.schema, d.defaulting))
 			}
 		case i < len(children):
 			panic(decodeError(path, fmt.Sprintf("component %s (%v) expected, found %v", c.Name, c.Type, children[i].Tag()), children[i]))
@@ -477,7 +488,7 @@ func (d *valueReader) decodeSet(element *Element, t *Type, n *Node, path string)
 		case field != nil:
 			fields = append(fields, field)
 		case c.DefaultValue != nil:
-			fields = append(fields, defaultElement(c, d.schema))
+			fields = append(fields, defaultElement(c, d.schema, d.defaulting))
 		case !c.CanBeAbsent():
 			panic(decodeError(path, fmt.Sprintf("component %s (%v) is missing", c.Name, c.Type), n))
 		}
@@ -637,13 +648,24 @@ func checkEnumerated(t *Type, element *Element, path string, n *Node) {
 	}
 }
 
-func defaultElement(c *Component, schema *Schema) *Element {
+// defaultElement gives the element of an absent component with a DEFAULT. reading are the
+// components whose DEFAULT is being read: a value that is absent in its own DEFAULT would be read
+// without end.
+func defaultElement(c *Component, schema *Schema, reading []*Component) *Element {
 	definition := c.Type.Resolve()
 	if isStructuredDefault(definition) {
+		for _, outer := range reading {
+			if outer == c {
+				panic(&SchemaError{
+					fmt.Sprintf("The DEFAULT of %s holds the component itself: the value has no end.", nameOrUnnamed(c)),
+					moduleNameOf(c), c.Line, c.Column,
+				})
+			}
+		}
 		if node := defaultNodeOf(schema, c); node != nil {
 			// The value is read from its node, as one in the data is: so it has all of an element.
 			var read *Element
-			decoder := &valueReader{schema: schema}
+			decoder := &valueReader{schema: schema, defaulting: append(reading[:len(reading):len(reading)], c)}
 			if catchParse(func() { read = decoder.decode(c.Type, node, c.Name, c.Name) }) == nil {
 				read.isDefault = true
 				return read
@@ -658,4 +680,18 @@ func defaultElement(c *Component, schema *Schema) *Element {
 		element.namedBits = namedBitsOf(definition, bits)
 	}
 	return element
+}
+
+func nameOrUnnamed(c *Component) string {
+	if c.Name == "" {
+		return "a component without a name"
+	}
+	return "component " + c.Name
+}
+
+func moduleNameOf(c *Component) string {
+	if c.Type != nil && c.Type.Module != nil {
+		return c.Type.Module.Name
+	}
+	return ""
 }

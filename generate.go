@@ -419,7 +419,13 @@ func fieldTag(name, role string) string {
 	if role != "" {
 		name += "," + role
 	}
-	return "`miniber:" + strconv.Quote(name) + "`"
+	tag := "miniber:" + strconv.Quote(name)
+	if strings.Contains(tag, "`") {
+		// A name can be the text of a type, which can hold anything a string of the module holds:
+		// a backtick would end the tag, and what follows it would be read as Go.
+		return strconv.Quote(tag)
+	}
+	return "`" + tag + "`"
 }
 
 func (g *generator) structBody(s shape, entry *generated) string {

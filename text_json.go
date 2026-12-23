@@ -748,6 +748,8 @@ type jsonToValues struct {
 	// The SEQUENCE and SET values being read, the innermost last, each with the components read
 	// so far.
 	reading []buildFrame
+	// Contents constraints inside contents constraints, the levels being read.
+	containedLevels int
 }
 
 // read gives the value Encode takes for the type, from its JSON form.
@@ -847,8 +849,12 @@ func (j *jsonToValues) read(json *jsonValue, position *Type, path string) any {
 		}
 		return jsonBits(jsonBytes(value.text, path, value), bitLength, path, json)
 	case KindOctetString:
-		if inside := plainContained(position); inside != nil && (json.kind != jsonString || jsonIsString(inside)) {
-			// OCTET STRING (CONTAINING Type): the value in it.
+		if inside := plainContained(position); j.containedLevels < maxContainedDepth && inside != nil &&
+			(json.kind != jsonString || jsonIsString(inside)) {
+			// OCTET STRING (CONTAINING Type): the value in it. A type can be the contents of itself:
+			// after the levels decoding reads, the value is the octets.
+			j.containedLevels++
+			defer func() { j.containedLevels-- }()
 			return derFromText(nodeFromText(j.schema, inside, j.read(json, inside, path), path, "JSON"), "JSON")
 		}
 		if json.kind != jsonString {

@@ -331,7 +331,12 @@ func (r *resolver) expand(t *Type) {
 		if of.Kind != t.Kind {
 			panic(r.err(fmt.Sprintf("COMPONENTS OF in a %v must refer to a %v.", t.Kind, t.Kind), c.componentsOf))
 		}
+		r.expandDepth++
+		if r.expandDepth > maxNesting {
+			panic(r.err(fmt.Sprintf("COMPONENTS OF nested more than %d levels.", maxNesting), c.componentsOf))
+		}
 		r.expand(of)
+		r.expandDepth--
 		// X.690 25.5: only the root components are included, as copies (they may be tagged again).
 		for _, included := range of.Components {
 			if !included.IsExtensionAddition {
@@ -368,6 +373,11 @@ func (r *resolver) expand(t *Type) {
 	// COMPONENTS OF can bring in a second component without a name: it is named as one written here.
 	nameUnnamed(components)
 	t.Components = components
+	// The types written inside the components, while this one is still being expanded: one that
+	// includes the components of this type would hold itself, and be expanded without end.
+	for _, c := range components {
+		r.expandInside(c.Type)
+	}
 	delete(r.expanding, t)
 	r.expanded[t] = true
 }
@@ -397,6 +407,42 @@ func (r *resolver) finish(t *Type) {
 	}
 	if len(t.NamedNumbers) > 0 {
 		r.resolveNamedNumbers(t)
+	}
+}
+
+// expandInside expands the SEQUENCE, SET or CHOICE written inside a type: the type itself, or what
+// its elements or its contents are. Not through references.
+func (r *resolver) expandInside(t *Type) {
+	for t != nil && t.Kind != KindReference {
+		if t.Kind == KindSequence || t.Kind == KindSet || t.Kind == KindChoice {
+			r.expand(t)
+			return
+		}
+		if t.ElementType != nil {
+			t = t.ElementType
+		} else {
+			t = t.Contained
+		}
+	}
+}
+
+// checkDefaultNesting reads the DEFAULT values that are read as data is (those of the structured
+// types), as decoding does the first time one is needed: one that holds its own component, absent,
+// is found now.
+func (r *resolver) checkDefaultNesting(t *Type) {
+	for _, c := range t.Components {
+		if c.DefaultValue == nil || !isStructuredDefault(c.Type.Resolve()) {
+			continue
+		}
+		func() {
+			defer func() {
+				if failure, ok := recover().(*SchemaError); ok {
+					panic(failure)
+				}
+				// Anything else is what decoding gives when the value is needed, as before.
+			}()
+			defaultElement(c, r.schema, nil)
+		}()
 	}
 }
 
