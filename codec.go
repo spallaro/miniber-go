@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Decoding and encoding of values with the types of the schema: what the two share.
@@ -94,14 +95,22 @@ func testConstraintsOf(schema *Schema, t *Type, value any, context *constraintCo
 	if context.depth > 50 {
 		return answerUnknown // types that contain each other
 	}
+	// The same type can be included many times over, by the types that include it: the answer for
+	// a value is found once in a test. One that is being found is not known yet.
+	included := t
+	if known, ok := context.known(included, value); ok {
+		return known
+	}
+	context.remember(included, value, answerUnknown)
 	context.depth++
-	defer func() { context.depth-- }()
 	result := answerYes
+loop:
 	for guard := 0; t != nil && guard < 1000; guard++ {
 		if t.Constraint != "" {
 			switch constraintOf(schema, t).test(value, false, context) {
 			case answerNo:
-				return answerNo
+				result = answerNo
+				break loop
 			case answerUnknown:
 				result = answerUnknown
 			}
@@ -111,7 +120,37 @@ func testConstraintsOf(schema *Schema, t *Type, value any, context *constraintCo
 		}
 		t = t.Target
 	}
+	context.depth--
+	context.remember(included, value, result)
 	return result
+}
+
+// checkContainedSubtypes: a constraint that includes the type it is written for, as in
+// D ::= INTEGER (D), says nothing about its values: an error when the modules are read. The type
+// can be named in the constraint by another name too (D ::= INTEGER (E) with E ::= D). Two types
+// that include each other, each in its own constraint, are not an error: their constraints are
+// not decided.
+func checkContainedSubtypes(schema *Schema, types []*Type) {
+	var included []containedSubtype
+	for _, t := range types {
+		included = addContained(constraintOf(schema, t), included[:0])
+		for _, contained := range included {
+			// Through the references, to the type the name stands for.
+			named := findTypeFrom(schema, contained.typeName, contained.module)
+			for guard := 0; named != nil && guard < 1000; guard++ {
+				if named == t {
+					panic(&SchemaError{
+						fmt.Sprintf("The constraint %s includes the type it is written for.", shortText(t.Constraint)),
+						t.Module.Name, t.Line, t.Column,
+					})
+				}
+				if named.Kind != KindReference {
+					break
+				}
+				named = named.Target
+			}
+		}
+	}
 }
 
 // ---------------------------------------------------------------
@@ -396,24 +435,30 @@ type tagSet struct {
 	tags map[int]bool
 }
 
-func firstTags(t *Type, depth int) map[int]bool {
-	if t == nil || depth > 100 {
+func firstTags(schema *Schema, t *Type, depth int) map[int]bool {
+	// Through the references, to the type that has a tag or says what it is.
+	for guard := 0; t != nil && t.Tag == nil && t.Kind == KindReference; guard++ {
+		if guard > 1000 {
+			return nil
+		}
+		t = t.Target
+	}
+	if t == nil || depth > 200 {
 		return nil
 	}
 	if t.Tag != nil {
 		return map[int]bool{tagKey(*t.Tag): true}
 	}
 	switch t.Kind {
-	case KindReference:
-		return firstTags(t.Target, depth+1)
 	case KindChoice:
 		all := map[int]bool{}
 		for _, c := range t.Components {
-			tags := firstTags(c.Type, depth+1)
-			if tags == nil {
+			// Found once for each type: an alternative can be the type of many others.
+			set := cachedFirstTags(schema, c.Type, depth+1)
+			if set.any {
 				return nil
 			}
-			for tag := range tags {
+			for tag := range set.tags {
 				all[tag] = true
 			}
 		}
@@ -430,21 +475,25 @@ func firstTags(t *Type, depth int) map[int]bool {
 // canStart reports whether a value of the type can start with the node. The tags are computed
 // once for each type: decoding asks for every component of every value.
 func canStart(schema *Schema, t *Type, node *Node) bool {
-	cached, ok := schema.firstTags.Load(t)
-	if !ok {
-		tags := firstTags(t, 0)
-		cached = &tagSet{any: tags == nil, tags: tags}
-		schema.firstTags.Store(t, cached)
-	}
-	set := cached.(*tagSet)
+	set := cachedFirstTags(schema, t, 0)
 	return set.any || set.tags[tagKey(node.Tag())]
+}
+
+func cachedFirstTags(schema *Schema, t *Type, depth int) *tagSet {
+	if cached, ok := schema.firstTags.Load(t); ok {
+		return cached.(*tagSet)
+	}
+	tags := firstTags(schema, t, depth)
+	set := &tagSet{any: tags == nil, tags: tags}
+	schema.firstTags.Store(t, set)
+	return set
 }
 
 // builtDefault is the node of a DEFAULT, or the lack of one.
 type builtDefault struct{ node *Node }
 
-// defaultNodeOf gives the node of the DEFAULT of a component whose type is one of
-// isStructuredDefault (nil if the value can't be read as one of its type).
+// defaultNodeOf gives the node of the DEFAULT of a component (nil if the value can't be read as
+// one of its type).
 func defaultNodeOf(schema *Schema, c *Component) *Node {
 	if cached, ok := schema.defaults.Load(c); ok {
 		return cached.(*builtDefault).node
@@ -460,6 +509,50 @@ func defaultNodeOf(schema *Schema, c *Component) *Node {
 	}
 	schema.defaults.Store(c, built)
 	return built.node
+}
+
+// defaultTimeOf gives the DEFAULT of a UTCTime or GeneralizedTime component, as the time it is:
+// the same time can be written in more than one way. False for the other types, and for a text
+// that is not a time.
+func defaultTimeOf(c *Component) (time.Time, bool) {
+	definition := c.Type.Resolve()
+	if definition == nil || definition.Kind != KindTime || c.DefaultValue == nil || c.DefaultValue.Kind != ValueString {
+		return time.Time{}, false
+	}
+	return timeOfText(definition, c.DefaultValue.Text)
+}
+
+func timeOfText(definition *Type, text string) (time.Time, bool) {
+	if definition.UniversalType != TypeUTCTime && definition.UniversalType != TypeGeneralizedTime {
+		return time.Time{}, false
+	}
+	contents, err := stringContents(TypeVisibleString, text)
+	if err != nil {
+		return time.Time{}, false
+	}
+	node := NewNode(UniversalTag(definition.UniversalType), contents)
+	var value time.Time
+	if definition.UniversalType == TypeUTCTime {
+		value, err = node.ReadUTCTime()
+	} else {
+		value, err = node.ReadGeneralizedTime()
+	}
+	return value, err == nil
+}
+
+// isTheDefault reports X.690 11.5: a value is the DEFAULT of its component, whatever the type, if
+// the two are written in the same way, or are the same time. node is the value, with its tags;
+// given is the value, if it is a time.
+func isTheDefault(schema *Schema, c *Component, node *Node, given time.Time, isTime bool) bool {
+	if sameAs := defaultNodeOf(schema, c); sameAs != nil && sameEncoding(sameAs, node) {
+		return true
+	}
+	if isTime {
+		if written, ok := defaultTimeOf(c); ok && written.Equal(given) {
+			return true
+		}
+	}
+	return false
 }
 
 func sameEncoding(a, b *Node) bool {
@@ -502,6 +595,24 @@ func defaultInput(position *Type, value *Value, depth int) any {
 			return nil
 		}
 		return notAValue
+	case KindTime:
+		if value.Kind == ValueString {
+			return value.Text // as written
+		}
+	case KindRelativeOID:
+		if value.ObjectIdentifier != "" {
+			return value.ObjectIdentifier
+		}
+	case KindOctetString:
+		if bits := value.Text; value.Kind == ValueBinaryString && len(bits)%8 == 0 {
+			octets := make([]byte, len(bits)/8)
+			for i := 0; i < len(bits); i++ {
+				if bits[i] == '1' {
+					octets[i>>3] |= 0x80 >> (i % 8)
+				}
+			}
+			return octets
+		}
 	case KindSequence, KindSet:
 		// { name value, name value }
 		if value.Kind != ValueBraces || len(value.Elements)%2 != 0 {
@@ -554,9 +665,13 @@ func defaultInput(position *Type, value *Value, depth int) any {
 		}
 		return &Choice{alternative.Name, chosen}
 	}
-	if t.Kind == KindObjectIdentifier && value.ObjectIdentifier == "" {
+	if (t.Kind == KindObjectIdentifier || t.Kind == KindRelativeOID) && value.ObjectIdentifier == "" {
 		// Inside another value: the numbers alone.
-		if value.Kind != ValueBraces || len(value.Elements) < 2 {
+		least := 2
+		if t.Kind == KindRelativeOID {
+			least = 1
+		}
+		if value.Kind != ValueBraces || len(value.Elements) < least {
 			return notAValue
 		}
 		arcs := make([]string, 0, len(value.Elements))

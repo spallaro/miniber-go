@@ -24,16 +24,39 @@ type Decoder struct {
 	MaxNodes int
 }
 
-// Decode reads the nodes of the data, as the function Decode does.
-func (d Decoder) Decode(data []byte) (*Nodes, error) {
-	maxDepth, maxNodes := d.MaxDepth, d.MaxNodes
+// limits gives the limits of the decoder, with the defaults for those not given.
+func (d Decoder) limits() (maxDepth, maxNodes int) {
+	maxDepth, maxNodes = d.MaxDepth, d.MaxNodes
 	if maxDepth == 0 {
 		maxDepth = DefaultMaxDepth
 	}
 	if maxNodes == 0 {
 		maxNodes = NoNodeLimit
 	}
+	return maxDepth, maxNodes
+}
+
+// Decode reads the nodes of the data, as the function Decode does.
+func (d Decoder) Decode(data []byte) (*Nodes, error) {
+	maxDepth, maxNodes := d.limits()
 	return readNodes(data, 0, d.Options, maxDepth, maxNodes)
+}
+
+// DecodeContents reads the contents of a node as nodes, with the options and the limits of the
+// decoder: some types carry a whole encoding in a primitive value, e.g. the OCTET STRING of an
+// X.509 extension. The node itself is not changed.
+//
+// The limits count from the contents: the nodes they are made of are at depth 1, and none has
+// been read. The limits of the decoding the node came from are not known here: give them again.
+// Contents that are not valid nodes, or are beyond the limits, give a *ParseError.
+func (d Decoder) DecodeContents(node *Node) (*Nodes, error) {
+	if err := node.unusable(); err != nil {
+		return nil, err
+	}
+	maxDepth, maxNodes := d.limits()
+	// The contents of a decoded node are read where they are, without copying them again; those
+	// of a node that was built never change.
+	return readNodes(node.contents, node.offset+len(node.header), d.Options|NoCopy, maxDepth, maxNodes)
 }
 
 // The reader of TLV nodes (X.690 8.1).
@@ -56,6 +79,9 @@ type reader struct {
 	maxNodes   int
 	nodeCount  int
 	pos        int
+	// With NoData and the strict rules: the indefinite lengths met, whose end-of-contents octets
+	// are to come.
+	openIndefinite int
 }
 
 // lazyLevel reads the inner nodes of the nodes at a depth, decoded with Lazy.
@@ -67,6 +93,15 @@ type lazyLevel struct {
 // readNodes reads all the nodes of the data; baseOffset is the offset of data[0] on the original
 // data.
 func readNodes(data []byte, baseOffset int, options DecodeOptions, maxDepth, maxNodes int) (*Nodes, error) {
+	nodeCount := 0
+	return readNodesAt(data, baseOffset, options, maxDepth, maxNodes, 1, &nodeCount)
+}
+
+// readNodesAt reads all the nodes of data that can be the contents of a node already read: the
+// limits are those of the whole. depth is the nesting level of the nodes read: 1, or one more
+// than the node they are in. nodeCount is the number of nodes read so far, and is left with those
+// read here.
+func readNodesAt(data []byte, baseOffset int, options DecodeOptions, maxDepth, maxNodes, depth int, nodeCount *int) (*Nodes, error) {
 	if maxDepth < 1 {
 		return nil, valueErrorf("Maximum depth must be at least 1.")
 	}
@@ -82,6 +117,9 @@ func readNodes(data []byte, baseOffset int, options DecodeOptions, maxDepth, max
 	if len(data) == 0 {
 		return nodes, nil
 	}
+	if depth > maxDepth {
+		return nil, limitErrorf("Maximum nesting depth (%d) exceeded (offset %d).", maxDepth, baseOffset)
+	}
 	if options&NoCopy == 0 {
 		// One copy of the data, so nodes don't depend on the caller's slice.
 		data = bytes.Clone(data)
@@ -95,10 +133,12 @@ func readNodes(data []byte, baseOffset int, options DecodeOptions, maxDepth, max
 		rules:      rules,
 		maxDepth:   maxDepth,
 		maxNodes:   maxNodes,
+		nodeCount:  *nodeCount,
 	}
-	if err := r.readAll(len(data), 1, nodes); err != nil {
+	if err := r.readAll(len(data), depth, nodes); err != nil {
 		return nil, err
 	}
+	*nodeCount = r.nodeCount
 	return nodes, nil
 }
 
@@ -143,7 +183,7 @@ func (r *reader) readAll(end, depth int, nodes *Nodes) error {
 func (r *reader) readNode(end, depth int) (*Node, error) {
 	data := r.data
 	if r.nodeCount >= r.maxNodes {
-		return nil, parseErrorf("Maximum number of nodes (%d) exceeded (offset %d).", r.maxNodes, r.baseOffset+r.pos)
+		return nil, limitErrorf("Maximum number of nodes (%d) exceeded (offset %d).", r.maxNodes, r.baseOffset+r.pos)
 	}
 	r.nodeCount++
 	node := &Node{offset: r.baseOffset + r.pos, decoded: true, implicitBase: -1}
@@ -166,10 +206,19 @@ func (r *reader) readNode(end, depth int) (*Node, error) {
 		// The data holds tags and lengths alone: nothing to pass over.
 		node.contents = []byte{}
 		node.noData = true
+		if r.strict {
+			// What identifier and length octets say by themselves.
+			if node.indefinite && !node.constructed {
+				return nil, parseErrorf("Indefinite length is not allowed for a primitive encoding (offset %d).", node.offset)
+			}
+			if err := checkWithoutContents(node, r.rules, &r.openIndefinite); err != nil {
+				return nil, err
+			}
+		}
 		return node, nil
 	}
 	if node.constructed && depth >= r.maxDepth && (node.indefinite || node.length > 0) {
-		return nil, parseErrorf("Maximum nesting depth (%d) exceeded (offset %d).", r.maxDepth, node.offset)
+		return nil, limitErrorf("Maximum nesting depth (%d) exceeded (offset %d).", r.maxDepth, node.offset)
 	}
 	if node.indefinite {
 		// 8.1.3.2 a): indefinite form only for constructed encodings.

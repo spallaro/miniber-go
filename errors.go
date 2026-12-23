@@ -1,6 +1,9 @@
 package miniber
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // ParseError is the error of data that is not valid: every error the decoder and the readers
 // give for the data they are given is one (errors.As finds it).
@@ -16,6 +19,22 @@ func (e *ParseError) Error() string { return e.msg }
 
 // Unwrap gives the error this one comes from, if any.
 func (e *ParseError) Unwrap() error { return e.cause }
+
+// limitError marks the error of data beyond a limit of the call (nesting depth, number of nodes):
+// not something to take as contents that are not nodes.
+type limitError struct{}
+
+func (limitError) Error() string { return "limit" }
+
+func limitErrorf(format string, args ...any) error {
+	return &ParseError{msg: fmt.Sprintf(format, args...), cause: limitError{}}
+}
+
+// isLimitError reports the error of data beyond a limit of the call.
+func isLimitError(err error) bool {
+	var limit limitError
+	return errors.As(err, &limit)
+}
 
 // ErrUnexpectedEnd is the error of data that ends before a node does. It is a *ParseError.
 var ErrUnexpectedEnd error = &ParseError{msg: "Unexpected end of stream."}

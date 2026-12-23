@@ -334,17 +334,26 @@ func TestDeepNestingIsRefusedNotFollowed(t *testing.T) {
 	if _, err := schema.FromJSON(strings.Repeat("[", depth), "Deep", 0); err == nil || !strings.Contains(err.Error(), "more than 64 levels of nesting") {
 		t.Fatalf("got %v", err)
 	}
-	// Elements of a later version are passed over, however deep they go.
-	unknown := strings.Repeat("<x>", depth) + strings.Repeat("</x>", depth)
-	element, err := schema.FromXML("<Deep>"+unknown+"</Deep>", "Deep", 0)
+	// Elements of a later version are passed over, as deep as elements can go: 64 levels inside
+	// the outermost one. Deeper ones are refused where they are found, whatever they are.
+	nested := func(levels int) string { return strings.Repeat("<x>", levels) + strings.Repeat("</x>", levels) }
+	element, err := schema.FromXML("<Deep>"+nested(maxTextDepth)+"</Deep>", "Deep", 0)
 	if err != nil || len(element.Fields()) != 0 {
 		t.Fatalf("got %v", err)
 	}
-	_, err = schema.FromXML("<Deep>"+strings.Repeat("<next>", 100)+strings.Repeat("</next>", 100)+"</Deep>", "Deep", 0)
-	if err == nil || !strings.Contains(err.Error(), "more than 64 levels of nesting") {
-		t.Fatalf("got %v", err)
+	for _, text := range []string{
+		"<Deep>" + nested(maxTextDepth+1) + "</Deep>",
+		"<Deep>" + strings.Repeat("<x>", depth),
+		"<Deep>" + nested(depth) + "</Deep>",
+		"<Deep>" + strings.Repeat("<next>", 100) + strings.Repeat("</next>", 100) + "</Deep>",
+		"<S>" + nested(depth) + "</S>",
+	} {
+		_, err = schema.FromXML(text, "Deep", 0)
+		if !isParseError(err) || !strings.HasPrefix(err.Error(), "Invalid XML: more than 64 levels of nesting (line 1, position ") {
+			t.Fatalf("got %v", err)
+		}
 	}
-	if _, err := schema.FromXML("<S>"+unknown+"</S>", "S", 0); err == nil || !strings.Contains(err.Error(), "text expected, found elements") {
+	if _, err := schema.FromXML("<S>"+nested(maxTextDepth)+"</S>", "S", 0); err == nil || !strings.Contains(err.Error(), "text expected, found elements") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -371,12 +380,22 @@ func FuzzFromJSON(f *testing.F) {
 			return
 		}
 		// What was read is written, and read again to the same encoding.
+		// What can't be written of what was read is an error of the text.
 		written, err := schema.ToJSON(element, false)
 		if err != nil {
+			if !isParseError(err) {
+				t.Fatalf("%s: written, an error of another kind: %T %v", one.Name, err, err)
+			}
 			return
+		}
+		if _, err := schema.ToXML(element, false); err != nil && !isParseError(err) {
+			t.Fatalf("%s: as XML, an error of another kind: %T %v", one.Name, err, err)
 		}
 		first, err := schema.EncodeElement(element, DER)
 		if err != nil {
+			if !isParseError(err) {
+				t.Fatalf("%s: encoded, an error of another kind: %T %v", one.Name, err, err)
+			}
 			return
 		}
 		back, err := SchemaDecoder{Schema: schema}.FromJSON(written, one)
@@ -412,10 +431,19 @@ func FuzzFromXML(f *testing.F) {
 		}
 		written, err := schema.ToXML(element, false)
 		if err != nil {
+			if !isParseError(err) {
+				t.Fatalf("%s: written, an error of another kind: %T %v", one.Name, err, err)
+			}
 			return
+		}
+		if _, err := schema.ToJSON(element, false); err != nil && !isParseError(err) {
+			t.Fatalf("%s: as JSON, an error of another kind: %T %v", one.Name, err, err)
 		}
 		first, err := schema.EncodeElement(element, DER)
 		if err != nil {
+			if !isParseError(err) {
+				t.Fatalf("%s: encoded, an error of another kind: %T %v", one.Name, err, err)
+			}
 			return
 		}
 		back, err := SchemaDecoder{Schema: schema}.FromXML(written, one)

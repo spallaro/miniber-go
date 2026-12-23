@@ -14,7 +14,8 @@ import (
 // ---------------------------------------------------------------
 // A reader of XML: elements and text. No DTD, no entities but the five of XML and the character
 // references: the text is not trusted. Attributes, comments and processing instructions are
-// skipped. Lines and positions count UTF-16 units, as in the other MiniBer libraries.
+// skipped; an XML declaration is allowed only at the very start. Lines and positions count UTF-16
+// units, as in the other MiniBer libraries.
 // ---------------------------------------------------------------
 
 // xmlChild is an element or a piece of text inside an element.
@@ -159,12 +160,27 @@ func (r *xmlReader) misc() {
 			r.pos += 4
 			r.skipTo("-->", "comment")
 		case r.startsWith("<?"):
-			r.pos += 2
-			r.skipTo("?>", "processing instruction")
+			r.instruction()
 		default:
 			return
 		}
 	}
+}
+
+// instruction passes over a processing instruction. One named "xml" is the XML declaration, which
+// can only be what the text starts with (XML 2.8); the name in other letter cases is not allowed
+// at all (XML 2.6).
+func (r *xmlReader) instruction() {
+	at := r.pos
+	r.pos += 2
+	end := r.pos
+	for end < len(r.xml) && end <= r.pos+3 && isNameChar(r.xml[end]) {
+		end++
+	}
+	if end == r.pos+3 && strings.EqualFold(stringOfUnits(r.xml[r.pos:end]), "xml") && (at != 0 || !r.startsWith("xml")) {
+		panic(r.error("an XML declaration is only allowed at the start of the text", at))
+	}
+	r.skipTo("?>", "processing instruction")
 }
 
 func (r *xmlReader) name() string {
@@ -193,6 +209,7 @@ func (r *xmlReader) parse() *xmlElement {
 	}
 	var root *xmlElement
 	var open []opened
+	elements := 0
 	var text []uint16
 	flush := func() {
 		if len(text) > 0 {
@@ -221,6 +238,9 @@ func (r *xmlReader) parse() *xmlElement {
 				}
 			case c < 0x20 && c != 0x09 && c != 0x0a || c == 0xfffe || c == 0xffff:
 				panic(r.error("character not allowed", r.pos))
+			case c == ']' && r.startsWith("]]>"):
+				// XML 2.4: the end of a CDATA section is not text.
+				panic(r.error(`"]]>" is not allowed in text`, r.pos))
 			default:
 				text = append(text, c)
 				r.pos++
@@ -242,8 +262,7 @@ func (r *xmlReader) parse() *xmlElement {
 				}
 			}
 		case r.startsWith("<?"):
-			r.pos += 2
-			r.skipTo("?>", "processing instruction")
+			r.instruction()
 		case r.startsWith("</"):
 			at := r.pos
 			r.pos += 2
@@ -261,6 +280,15 @@ func (r *xmlReader) parse() *xmlElement {
 			open = open[:len(open)-1]
 		default:
 			r.pos++
+			// The limits, as the text is read: an element takes many times the memory of its
+			// text. The values nest for 64 levels (the check is where they are read, and says
+			// where); the last can hold an empty element, as <true/>. Nothing is read beyond.
+			if len(open) > maxTextDepth {
+				panic(r.error(fmt.Sprintf("more than %d levels of nesting", maxTextDepth), r.pos))
+			}
+			if elements++; elements > maxTextValues {
+				panic(r.error(fmt.Sprintf("more than %d elements", maxTextValues), r.pos))
+			}
 			line, position := r.where(r.pos)
 			qualified := r.name()
 			element := &xmlElement{name: qualified[strings.LastIndexByte(qualified, ':')+1:], line: line, position: position}
@@ -494,6 +522,13 @@ func itemIsItsOwnElement(itemType *Type) bool {
 // Writer.
 // ---------------------------------------------------------------
 
+// notInXML is the error of a character XML has no way to write.
+type notInXML rune
+
+func (c notInXML) Error() string {
+	return fmt.Sprintf("Character U+%04X can't be written in XML.", rune(c))
+}
+
 func xmlText(text string) string {
 	var out strings.Builder
 	for _, c := range text {
@@ -509,7 +544,7 @@ func xmlText(text string) string {
 			out.WriteString("&#13;")
 		default:
 			if c < 0x20 && c != '\t' && c != '\n' || c == 0xfffe || c == 0xffff {
-				panic(textFailure{valueErrorf("Character U+%04X can't be written in XML.", c)})
+				panic(textFailure{notInXML(c)})
 			}
 			out.WriteRune(c)
 		}
@@ -589,7 +624,7 @@ func writeXMLValue(e *Element, indented bool, level int) (string, bool) {
 		if e.namedValue != "" {
 			return "<" + e.namedValue + "/>", false
 		}
-		return read(e.Integer()).String(), false
+		return read(e.integerText()), false
 	case KindNull:
 		return "", false
 	case KindReal:
@@ -839,7 +874,7 @@ func (x *xmlToValues) read(element *xmlElement, position *Type, path string, dep
 	case KindEnumerated:
 		// The item as an empty element, or as text; a number for an item of a later version.
 		item := nameOrText(element, path)
-		if item != "" && (isDigitUnit(firstUnit(item)) || strings.HasPrefix(item, "-")) {
+		if item != "" && (item[0] >= '0' && item[0] <= '9' || item[0] == '-') {
 			return xmlInteger(element, item, path)
 		}
 		return item
@@ -1042,12 +1077,23 @@ func (x *xmlToValues) item(element *xmlElement, itemType *Type, path string, dep
 
 // ToXML writes an element as XML, with the basic XML Encoding Rules (X.693); indented, on several
 // lines. Components that have their DEFAULT value are not written.
+//
+// A character string can hold characters XML has no way to write (U+0001, say): the error is a
+// *ParseError for a decoded element, whose string is data, and a *ValueError for the element of a
+// value that was given (ElementOf). An INTEGER of more than 4096 characters is not written: a
+// *ParseError.
 func (s *Schema) ToXML(element *Element, indented bool) (text string, err error) {
 	if element == nil || element.typ == nil {
 		return "", valueErrorf("There is no element to write.")
 	}
 	if err := writing(func() { text = writeXMLElement(xmlNameOf(element.typ), element, indented, 0) }); err != nil {
-		return "", err
+		if character, ok := err.(notInXML); ok {
+			if element.given {
+				return "", &ValueError{msg: character.Error()}
+			}
+			return "", &ParseError{msg: character.Error(), cause: character}
+		}
+		return "", notWritten(element, err)
 	}
 	return text, nil
 }

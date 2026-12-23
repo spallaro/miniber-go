@@ -1,0 +1,10 @@
+-- Test module of MiniBer (MIT license, like the rest of the repository): types named as the members
+-- the generated classes have, and a type that is NULL. See HardeningTests.cs.
+MiniBerNames DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+    Decode ::= SEQUENCE { encode INTEGER, decode BOOLEAN OPTIONAL }
+    ToJson ::= SEQUENCE { fromJson Decode OPTIONAL }
+    Set ::= CHOICE { set INTEGER, none BOOLEAN }
+    Encode ::= ENUMERATED { decode(0), encode(1) }
+    Nothing ::= NULL
+    Carrier ::= SEQUENCE { nothing Nothing, more NULL OPTIONAL }
+END

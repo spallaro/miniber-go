@@ -5,6 +5,7 @@ import (
 	"go/format"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // GenerateOptions say how GenerateGo writes the code.
@@ -63,7 +64,8 @@ func GenerateGo(texts []string, options GenerateOptions) (*GeneratedCode, error)
 		// As gofmt writes it.
 		formatted, err := format.Source([]byte(code.Files[i].Text))
 		if err != nil {
-			return nil, fmt.Errorf("miniber: the code written for %s is not valid Go: %w", code.Files[i].Name, err)
+			// Whatever the modules say, the error is one of the modules.
+			return nil, &SchemaError{Message: fmt.Sprintf("The code written for %s is not valid Go: %v.", code.Files[i].Name, err)}
 		}
 		code.Files[i].Text = string(formatted)
 	}
@@ -110,14 +112,20 @@ func (g *generator) take(name string) string {
 	return candidate
 }
 
+// fileNameOf gives the name of the file of a module: its letters and digits in lower case, "_" for
+// anything else. Go passes over the files whose names start with "_" or ".": the name starts with
+// a letter or a digit, also when the name of the module doesn't start with one of ASCII.
 func fileNameOf(module string) string {
 	var name strings.Builder
 	for _, c := range strings.ToLower(module) {
 		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
 			name.WriteRune(c)
-		} else {
+		} else if name.Len() > 0 {
 			name.WriteByte('_')
 		}
+	}
+	if name.Len() == 0 {
+		return "module_asn1.go"
 	}
 	return name.String() + "_asn1.go"
 }
@@ -194,11 +202,55 @@ func (g *generator) holder(texts []string) string {
 	code.WriteString("func Schema() *miniber.Schema { return parseSchema() }\n\n")
 	code.WriteString("var asn1Modules = []string{\n")
 	for _, text := range texts {
-		literal := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
-		code.WriteString("\t`" + strings.ReplaceAll(literal, "`", "` + \"`\" + `") + "`,\n")
+		code.WriteString("\t" + moduleLiteral(text) + ",\n")
 	}
 	code.WriteString("}\n")
 	return code.String()
+}
+
+// moduleLiteral writes the text of a module as a Go string, which is read into the same tokens as
+// the text the code is written from: the types of the code are those of the schema it parses.
+func moduleLiteral(text string) string {
+	// The text as it is read: what is not valid UTF-8 is U+FFFD, which Go can hold.
+	text = string([]rune(text))
+	// One line feed for a line end of two characters, where that changes nothing: in a string of
+	// the module it would.
+	if plain := strings.ReplaceAll(text, "\r\n", "\n"); sameTokens(plain, text) {
+		text = plain
+	}
+	var code strings.Builder
+	code.WriteByte('`')
+	for _, c := range text {
+		switch c {
+		case '`', '\r', 0, 0xfeff:
+			// What a raw string can't hold. Go takes the carriage returns out of one: a comment of
+			// the module that goes on after one would end there.
+			code.WriteString("` + " + strconv.Quote(string(c)) + " + `")
+		default:
+			code.WriteRune(c)
+		}
+	}
+	code.WriteByte('`')
+	return code.String()
+}
+
+// sameTokens reports whether two texts of modules are read into the same tokens, at the same
+// places.
+func sameTokens(a, b string) bool {
+	first, err := tokenize(a)
+	if err != nil {
+		return false
+	}
+	second, err := tokenize(b)
+	if err != nil || len(first) != len(second) {
+		return false
+	}
+	for i := range first {
+		if *first[i] != *second[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (g *generator) moduleFile(module *Module, valueNames map[*ValueAssignment]string) string {
@@ -301,10 +353,34 @@ func (g *generator) declare(t *Type, entry *generated) string {
 	case shapeEnum:
 		code.WriteString(g.enum(s, entry))
 	default:
-		fmt.Fprintf(&code, "type %s = %s\n\n", entry.name, g.inline(s, entry.name, true))
+		form := "="
+		if s.kind == shapeList && g.listOfItself(s.typ) {
+			// T ::= SEQUENCE OF T. Go has no alias for a type made of itself: a type of its own.
+			form = ""
+		}
+		fmt.Fprintf(&code, "type %s %s %s\n\n", entry.name, form, g.inline(s, entry.name, true))
 	}
 	code.WriteString(g.after.String())
 	return code.String()
+}
+
+// listOfItself reports a SEQUENCE OF or SET OF whose items are the list itself, or lists that
+// come back to it with nothing but lists between: T ::= SEQUENCE OF T, F ::= SET OF SEQUENCE OF F,
+// A ::= SEQUENCE OF B with B ::= SET OF A.
+func (g *generator) listOfItself(list *Type) bool {
+	seen := map[*Type]bool{}
+	for t := list; !seen[t]; {
+		seen[t] = true
+		s := g.shape(t.ElementType)
+		if s.kind != shapeList {
+			return false
+		}
+		if s.typ == list {
+			return true
+		}
+		t = s.typ
+	}
+	return false
 }
 
 func (g *generator) shape(position *Type) shape { return shapeOf(position, g.options.Int64) }
@@ -542,8 +618,15 @@ func (g *generator) namedBits(t *Type, context string) {
 	}
 }
 
-// docComment writes a comment of one line: white space made one space, long texts cut.
+// docComment writes a comment of one line: white space made one space, long texts cut. A string
+// of a module can hold what Go doesn't take in its source (U+0000, U+FEFF): a space for those.
 func docComment(text, indent string) string {
+	text = strings.Map(func(c rune) rune {
+		if unicode.IsControl(c) || c == 0xfeff {
+			return ' '
+		}
+		return c
+	}, text)
 	text = strings.Join(strings.Fields(text), " ")
 	if units := []rune(text); len(units) > 300 {
 		text = string(units[:300]) + "..."

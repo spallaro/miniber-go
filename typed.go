@@ -111,7 +111,12 @@ func (c *Codec[T]) element(value T) (*Element, error) {
 	if err != nil {
 		return nil, err
 	}
-	return SchemaDecoder{Schema: c.schema}.DecodeNode(node, c.typ)
+	element, err := SchemaDecoder{Schema: c.schema}.DecodeNode(node, c.typ)
+	if err != nil {
+		return nil, err
+	}
+	element.given = true
+	return element, nil
 }
 
 // ToJSON writes a value as JSON, with the JSON Encoding Rules (X.697).
@@ -316,7 +321,7 @@ func fromElementInto(e *Element, target reflect.Value, path string) error {
 			return err
 		}
 		if !number.IsInt64() || target.OverflowInt(number.Int64()) {
-			return parseErrorf("%s: %v is out of the range of its type, and doesn't fit %v.", path, number, target.Type())
+			return parseErrorf("%s: %s is out of the range of its type, and doesn't fit %v.", path, shortNumber(number), target.Type())
 		}
 		target.SetInt(number.Int64())
 		return nil
@@ -326,7 +331,7 @@ func fromElementInto(e *Element, target reflect.Value, path string) error {
 			return err
 		}
 		if !number.IsUint64() || target.OverflowUint(number.Uint64()) {
-			return parseErrorf("%s: %v is out of the range of its type, and doesn't fit %v.", path, number, target.Type())
+			return parseErrorf("%s: %s is out of the range of its type, and doesn't fit %v.", path, shortNumber(number), target.Type())
 		}
 		target.SetUint(number.Uint64())
 		return nil

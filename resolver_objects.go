@@ -9,6 +9,19 @@ import (
 // uses itself with other parameters each time would never end.
 const maxExpansions = 10000
 
+// maxInstantiationDepth: a parameterized type used in a parameterized type, used in another, how
+// many levels are read. What is given for a parameter can hold the parameter of the level before
+// more than once, and be twice as large at every level; real modules have a few levels.
+const maxInstantiationDepth = 16
+
+// maxObjectsInSets is the number of objects the object sets of the modules can hold, counted in
+// each set that lists them.
+const maxObjectsInSets = 1000000
+
+// maxSetNesting: a set that includes a set that includes a set, written before them, how far it is
+// followed.
+const maxSetNesting = 100
+
 // missingModuleValue stops the reading of a value that refers to a module that was not given:
 // that is reported once, for the module.
 type missingModuleValue struct{}
@@ -103,23 +116,9 @@ func (r *resolver) readArguments(definition *parameterizedType, use *Module, arg
 	return given
 }
 
-func (r *resolver) knowsSet(set *ObjectSet) bool {
-	for _, known := range r.allSets {
-		if known == set {
-			return true
-		}
-	}
-	return false
-}
+func (r *resolver) knowsSet(set *ObjectSet) bool { return r.knownSets[set] }
 
-func (r *resolver) knowsObject(object *Object) bool {
-	for _, known := range r.allObjects {
-		if known == object {
-			return true
-		}
-	}
-	return false
-}
+func (r *resolver) knowsObject(object *Object) bool { return r.knownObjects[object] }
 
 func (r *resolver) collectArguments(given []*argument) {
 	for _, arg := range given {
@@ -325,6 +324,10 @@ func (r *resolver) valueSetType(module *Module, pending *pendingSet) *Type {
 
 func (r *resolver) collect(item *Object) {
 	r.allObjects = append(r.allObjects, item)
+	if r.knownObjects == nil {
+		r.knownObjects = map[*Object]bool{}
+	}
+	r.knownObjects[item] = true
 	for _, setting := range item.Settings {
 		if setting.Object != nil {
 			r.collect(setting.Object)
@@ -337,6 +340,10 @@ func (r *resolver) collect(item *Object) {
 
 func (r *resolver) collectSet(set *ObjectSet) {
 	r.allSets = append(r.allSets, set)
+	if r.knownSets == nil {
+		r.knownSets = map[*ObjectSet]bool{}
+	}
+	r.knownSets[set] = true
 	for _, top := range set.elements {
 		for _, element := range top.all() {
 			if element.object != nil && !r.knowsObject(element.object) {
@@ -441,6 +448,15 @@ func (r *resolver) flatten(set *ObjectSet, done, visiting map[*ObjectSet]bool) [
 	if visiting[set] {
 		panic(&SchemaError{fmt.Sprintf("Object set %s refers back to itself.", set.Name), set.Module.Name, set.Line, set.Column})
 	}
+	if len(visiting) >= maxSetNesting {
+		// Each set is read inside the one that includes it: the stack of the process has an end.
+		name := set.Name
+		if name == "" {
+			name = "a set"
+		}
+		panic(&SchemaError{fmt.Sprintf("Object sets that include other object sets, more than %d levels: %s never ends.",
+			maxSetNesting, name), set.Module.Name, set.Line, set.Column})
+	}
 	visiting[set] = true
 	var objects []*Object
 	seen := map[*Object]bool{}
@@ -459,6 +475,13 @@ func (r *resolver) flatten(set *ObjectSet, done, visiting map[*ObjectSet]bool) [
 				objects = append(objects, item)
 			}
 		}
+	}
+	// A set can include another, which includes another: each one lists all its objects, and a
+	// chain of them takes a memory that grows with the square of its length.
+	r.objectsInSets += len(objects)
+	if r.objectsInSets > maxObjectsInSets {
+		panic(&SchemaError{fmt.Sprintf("The object sets hold more than %d objects in all.", maxObjectsInSets),
+			set.Module.Name, set.Line, set.Column})
 	}
 	set.Objects = objects
 	delete(visiting, set)

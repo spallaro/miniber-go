@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -55,7 +56,8 @@ func TestSchemaVectors(t *testing.T) {
 			} else if data, err = hex.DecodeString(strings.Join(parts[4:], "")); err != nil {
 				t.Fatalf("line %d: %v", i+1, err)
 			}
-			actual = decodeSchemaCase(schema, vectorOptions(parts[2]), parts[3], data, parts[1] != "file")
+			actual = decodeSchemaCase(schema, vectorOptions(parts[2]), vectorLimit(parts[2], "depth="),
+				vectorLimit(parts[2], "nodes="), parts[3], data, parts[1] != "file")
 		case strings.HasPrefix(line, "> json "), strings.HasPrefix(line, "> xml "):
 			parts := strings.Split(line, " ")
 			text := ""
@@ -151,11 +153,16 @@ func schemaCase(texts func() ([]string, error)) (*Schema, []string) {
 	return schema, output
 }
 
-func decodeSchemaCase(schema *Schema, options DecodeOptions, typeName string, data []byte, indented bool) []string {
+func decodeSchemaCase(schema *Schema, options DecodeOptions, maxDepth, maxNodes int, typeName string, data []byte,
+	indented bool) []string {
 	if schema == nil {
 		return []string{"error: no schema"}
 	}
-	element, err := schema.Decode(data, typeName, options)
+	t, err := schema.Type(typeName)
+	var element *Element
+	if err == nil {
+		element, err = SchemaDecoder{Schema: schema, Options: options, MaxDepth: maxDepth, MaxNodes: maxNodes}.Decode(data, t)
+	}
 	if err != nil {
 		if isParseError(err) {
 			return []string{"error: " + err.Error()}
@@ -218,7 +225,15 @@ func textForms(schema *Schema, element *Element, indented bool, output []string)
 		}
 		text, err := write(element, false)
 		if err != nil {
-			output = append(output, name+": error")
+			// Data that is read and can't be written. A character that XML can't hold is found by
+			// the writer of each language, with its own words.
+			var character notInXML
+			var value *ValueError
+			if isParseError(err) && !errors.As(err, &character) && !errors.As(err, &value) {
+				output = append(output, name+": error: "+err.Error())
+			} else {
+				output = append(output, name+": error")
+			}
 			continue
 		}
 		output = append(output, strings.Split(name+": "+text, "\n")...) // a string can hold line breaks
@@ -468,6 +483,21 @@ func inside(t *Type, depth int, output []string) []string {
 		}
 	}
 	return output
+}
+
+// vectorLimit gives "depth=3" or "nodes=100" among the options, a limit of the call: 0, the
+// default, without it.
+func vectorLimit(options, name string) int {
+	for _, part := range strings.Split(options, "+") {
+		if strings.HasPrefix(part, name) {
+			limit, err := strconv.Atoi(part[len(name):])
+			if err != nil {
+				panic(err)
+			}
+			return limit
+		}
+	}
+	return 0
 }
 
 func vectorOptions(text string) DecodeOptions {

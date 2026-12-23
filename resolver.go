@@ -38,6 +38,13 @@ type resolver struct {
 	// Every object, those written in place inside sets and other objects included.
 	allObjects []*Object
 	allSets    []*ObjectSet
+	// The same, to tell at once if one is there.
+	knownObjects map[*Object]bool
+	knownSets    map[*ObjectSet]bool
+	// What each object gives for the UNIQUE field of its class: looked for once.
+	uniqueValues map[*Object]*Value
+	// The objects the object sets hold, counted in each set that lists them.
+	objectsInSets int
 	// A parameterized type with what is given for its parameters: read once.
 	instances       ordered[*Type]
 	classFieldsDone map[*Type]bool
@@ -259,6 +266,16 @@ func (r *resolver) run() {
 	// A DEFAULT value in which the component itself is absent has no end (needs the values).
 	everywhere(r.checkDefaultNesting, false, false)
 	outside(r.checkDefaultNesting, false)
+	// A constraint can't include the type it is written for (needs the values).
+	var constrained []*Type
+	addConstrained := func(t *Type) {
+		if t.Constraint != "" {
+			constrained = append(constrained, t)
+		}
+	}
+	everywhere(addConstrained, false, false)
+	outside(addConstrained, false)
+	checkContainedSubtypes(r.schema, constrained)
 	// The text of the modules is no longer needed.
 	for _, module := range r.modules {
 		module.tokens = nil
@@ -483,7 +500,7 @@ func (r *resolver) readObjects() {
 		for _, set := range module.objectSets.values() {
 			r.collectSet(set)
 		}
-		module.pendingSets = nil
+		module.pendingSets, module.pendingSetNames = nil, nil
 	}
 }
 
@@ -511,15 +528,22 @@ func (r *resolver) everyType(action func(*Type)) {
 }
 
 func (r *resolver) expandParameterized() {
-	var pending []*Type
-	note := func(t *Type) {
-		if t.argumentsStart >= 0 && t.Target == nil && t.Kind == KindReference {
-			pending = append(pending, t)
+	// The uses, each with how many parameterized types it is inside of.
+	type found struct {
+		use   *Type
+		depth int
+	}
+	var pending []found
+	noteAt := func(depth int) func(*Type) {
+		return func(t *Type) {
+			if t.argumentsStart >= 0 && t.Target == nil && t.Kind == KindReference {
+				pending = append(pending, found{t, depth})
+			}
 		}
 	}
-	r.everyType(note)
+	r.everyType(noteAt(1))
 	for next := 0; next < len(pending); next++ {
-		use := pending[next]
+		use, depth := pending[next].use, pending[next].depth
 		if use.Target != nil {
 			continue
 		}
@@ -534,11 +558,15 @@ func (r *resolver) expandParameterized() {
 				panic(r.err(fmt.Sprintf("Parameterized types expanded more than %d times: %s{...} never ends.",
 					maxExpansions, use.ReferenceName), use))
 			}
+			if depth > maxInstantiationDepth {
+				panic(r.err(fmt.Sprintf("Parameterized types used one in the other for more than %d levels: %s{...} never ends.",
+					maxInstantiationDepth, use.ReferenceName), use))
+			}
 			failure := attempt(func() {
 				before := r.instances.len()
 				use.Target = r.instantiate(use, definition)
 				if r.instances.len() > before {
-					r.walk(use.Target, note) // the parameterized types it uses in turn
+					r.walk(use.Target, noteAt(depth+1)) // the parameterized types it uses in turn
 				}
 			})
 			if failure == nil {

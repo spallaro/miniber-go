@@ -475,7 +475,9 @@ type Module struct {
 	headerOID *Value
 	// Until the modules are resolved: objects and object sets are read then, when their classes
 	// are known, from the tokens of the module.
-	pendingSets          []*pendingSet
+	pendingSets []*pendingSet
+	// Their names: asked for every assignment of the module.
+	pendingSetNames      map[string]bool
 	parameterized        ordered[*parameterizedType]
 	parameterizedObjects ordered[*parameterizedType]
 	parameterizedValues  ordered[*parameterizedType]

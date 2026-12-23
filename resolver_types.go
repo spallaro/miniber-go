@@ -21,17 +21,14 @@ func (r *resolver) evaluate(element *objectSetElement, set *ObjectSet, done, vis
 	if set.Name != "" {
 		leftOut = " " + set.Name
 	}
-	among := func(list []*Object, item *Object) bool {
-		for _, other := range list {
-			if sameObject(other, item) {
-				return true
-			}
-		}
-		return false
-	}
+	var seen *sameObjects
 	add := func(item *Object) {
-		if !among(result, item) {
+		if seen == nil {
+			seen = r.newSameObjects(nil)
+		}
+		if !seen.contains(item) {
 			result = append(result, item)
+			seen.add(item)
 		}
 	}
 	switch {
@@ -53,10 +50,10 @@ func (r *resolver) evaluate(element *objectSetElement, set *ObjectSet, done, vis
 	case element.intersection != nil:
 		result = r.evaluate(element.intersection[0], set, done, visiting)
 		for _, part := range element.intersection[1:] {
-			other := r.evaluate(part, set, done, visiting)
+			other := r.newSameObjects(r.evaluate(part, set, done, visiting))
 			var common []*Object
 			for _, item := range result {
-				if among(other, item) {
+				if other.contains(item) {
 					common = append(common, item)
 				}
 			}
@@ -107,10 +104,10 @@ func (r *resolver) evaluate(element *objectSetElement, set *ObjectSet, done, vis
 		}
 	}
 	if element.except != nil {
-		without := r.evaluate(element.except, set, done, visiting)
+		without := r.newSameObjects(r.evaluate(element.except, set, done, visiting))
 		var kept []*Object
 		for _, item := range result {
-			if !among(without, item) {
+			if !without.contains(item) {
 				kept = append(kept, item)
 			}
 		}
@@ -306,6 +303,21 @@ func (r *resolver) builtin(name string, at *Type) *Type {
 
 // --- 2. COMPONENTS OF, automatic tagging ---
 
+// maxComponents is the number of components a type can have, once those of COMPONENTS OF are in it.
+const maxComponents = 10000
+
+var tooManyComponents = fmt.Sprintf("A type with COMPONENTS OF can't have more than %d components.", maxComponents)
+
+// maxNamedBit is the largest number a named bit can have: a string of 128 KiB.
+const maxNamedBit = 1048575
+
+// maxOIDComponents is the number of components an OBJECT IDENTIFIER or RELATIVE-OID value can
+// have in a module.
+const maxOIDComponents = 256
+
+// maxOIDComponent is the largest component: 64 octets of 7 bits.
+var maxOIDComponent = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 448), big.NewInt(1))
+
 func (r *resolver) expand(t *Type) {
 	if t.Kind != KindSequence && t.Kind != KindSet && t.Kind != KindChoice {
 		return
@@ -318,6 +330,7 @@ func (r *resolver) expand(t *Type) {
 	}
 	r.expanding[t] = true
 	components := []*Component{}
+	includes := false
 	for _, c := range *t.parsedComponents {
 		if c.componentsOf == nil {
 			components = append(components, c)
@@ -340,9 +353,18 @@ func (r *resolver) expand(t *Type) {
 		// X.690 25.5: only the root components are included, as copies (they may be tagged again).
 		for _, included := range of.Components {
 			if !included.IsExtensionAddition {
+				// A type can include another twice over, which includes another twice over: the
+				// components double at every level.
+				if len(components) >= maxComponents {
+					panic(r.err(tooManyComponents, t))
+				}
 				components = append(components, included.with(included.Type.clone(), c.IsExtensionAddition))
 			}
 		}
+		includes = true
+	}
+	if len(components) > maxComponents && includes {
+		panic(r.err(tooManyComponents, t))
 	}
 	// X.680 25.3: AUTOMATIC TAGS tags the components [0], [1]... if none of the root components
 	// written in this type has a tag.
@@ -407,6 +429,15 @@ func (r *resolver) finish(t *Type) {
 	}
 	if len(t.NamedNumbers) > 0 {
 		r.resolveNamedNumbers(t)
+		if t.Kind == KindBitString {
+			// The number of a bit is its place in the string: a value with the bit set has all the
+			// octets before it.
+			for _, bit := range t.NamedNumbers {
+				if bit.Number != nil && (bit.Number.Sign() < 0 || bit.Number.Cmp(big.NewInt(maxNamedBit)) > 0) {
+					panic(r.err(fmt.Sprintf("%s: the number of a named bit must be from 0 to %d.", bit.Name, maxNamedBit), t))
+				}
+			}
+		}
 	}
 }
 
@@ -814,6 +845,21 @@ func (r *resolver) oid(value *Value, module *Module, visiting map[*ValueAssignme
 	if len(arcs) == 0 || !relative && len(arcs) < 2 {
 		panic(r.errAt("An OBJECT IDENTIFIER needs at least two components.", value, module))
 	}
+	// A value can start with another, which starts with another: each one is written whole, and a
+	// chain of them takes a memory that grows with the square of its length.
+	if len(arcs) > maxOIDComponents {
+		panic(r.errAt(fmt.Sprintf("An OBJECT IDENTIFIER value of more than %d components is not supported.", maxOIDComponents), value, module))
+	}
+	// What no encoding can hold (MaxOIDSubidentifierOctets).
+	for _, arc := range arcs {
+		if arc.Cmp(maxOIDComponent) > 0 {
+			name := "OBJECT IDENTIFIER"
+			if relative {
+				name = "RELATIVE-OID"
+			}
+			panic(r.errAt(name+" arc too large (maximum 64 octets).", value, module))
+		}
+	}
 	return joinStrings(arcs, ".")
 }
 
@@ -878,27 +924,79 @@ func isUntaggedChoiceLike(t *Type) bool {
 	return false
 }
 
-// sameObject: two objects are the same if they are one object, or have the same value in the
-// UNIQUE field of their class (an object written in place twice).
-func sameObject(a, b *Object) bool {
-	if a == b {
+// sameObjects holds objects, to tell if one is among them. Two objects are the same if they are
+// one object, or have the same value in the UNIQUE field of their class (an object written in
+// place twice). Found at once, however many the objects are: a set that includes a set that
+// includes a set compares each object with all the others otherwise.
+type sameObjects struct {
+	r           *resolver
+	items       map[*Object]bool
+	identifiers map[*ObjectClass]map[string]bool
+	numbers     map[*ObjectClass]map[string]bool
+}
+
+func (r *resolver) newSameObjects(objects []*Object) *sameObjects {
+	s := &sameObjects{
+		r: r, items: map[*Object]bool{},
+		identifiers: map[*ObjectClass]map[string]bool{}, numbers: map[*ObjectClass]map[string]bool{},
+	}
+	for _, item := range objects {
+		s.add(item)
+	}
+	return s
+}
+
+// uniqueValue gives what an object gives for the UNIQUE field of its class, or nil.
+func (r *resolver) uniqueValue(item *Object) *Value {
+	if value, ok := r.uniqueValues[item]; ok {
+		return value
+	}
+	var value *Value
+	for _, field := range item.Class.Fields {
+		if field.IsUnique {
+			if setting := item.Get(field.Name); setting != nil {
+				value = setting.Value
+			}
+			break
+		}
+	}
+	if r.uniqueValues == nil {
+		r.uniqueValues = map[*Object]*Value{}
+	}
+	r.uniqueValues[item] = value
+	return value
+}
+
+func (s *sameObjects) contains(item *Object) bool {
+	if s.items[item] {
 		return true
 	}
-	if a.Class != b.Class {
-		return false
+	value := s.r.uniqueValue(item)
+	return value != nil && (value.ObjectIdentifier != "" && s.identifiers[item.Class][value.ObjectIdentifier] ||
+		value.Number != nil && s.numbers[item.Class][value.Number.String()])
+}
+
+func (s *sameObjects) add(item *Object) {
+	if s.items[item] {
+		return
 	}
-	for _, field := range a.Class.Fields {
-		if !field.IsUnique {
-			continue
-		}
-		x, y := a.Get(field.Name), b.Get(field.Name)
-		if x == nil || y == nil || x.Value == nil || y.Value == nil {
-			return false
-		}
-		return x.Value.ObjectIdentifier != "" && x.Value.ObjectIdentifier == y.Value.ObjectIdentifier ||
-			x.Value.Number != nil && y.Value.Number != nil && x.Value.Number.Cmp(y.Value.Number) == 0
+	s.items[item] = true
+	value := s.r.uniqueValue(item)
+	if value == nil {
+		return
 	}
-	return false
+	note := func(table map[*ObjectClass]map[string]bool, key string) {
+		if table[item.Class] == nil {
+			table[item.Class] = map[string]bool{}
+		}
+		table[item.Class][key] = true
+	}
+	if value.ObjectIdentifier != "" {
+		note(s.identifiers, value.ObjectIdentifier)
+	}
+	if value.Number != nil {
+		note(s.numbers, value.Number.String())
+	}
 }
 
 // fromUnresolved reports a resolved value assignment whose value stayed empty because of a module
@@ -1003,10 +1101,5 @@ func defines(module *Module, name string) bool {
 		module.parameterizedValues.has(name) || module.parameterizedClasses.has(name) || module.unsupportedNames[name] {
 		return true
 	}
-	for _, pending := range module.pendingSets {
-		if pending.name == name {
-			return true
-		}
-	}
-	return false
+	return module.pendingSetNames[name]
 }

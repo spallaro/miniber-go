@@ -69,6 +69,10 @@ func (v *jsonValue) member(name string) *jsonValue {
 // Levels of nesting read in JSON and in XML.
 const maxTextDepth = 64
 
+// maxTextValues is the number of values a JSON text can hold, the arrays and objects and what is
+// in them, and of elements an XML text can: each one takes many times the memory of its text.
+const maxTextValues = 1000000
+
 // unquoted gives the text between the quotes forMessage puts around it.
 func unquoted(text string) string {
 	result := forMessage([]byte(text))
@@ -128,6 +132,8 @@ func tryNumber(text string, numberBase int) (int, bool) {
 type jsonReader struct {
 	json []uint16
 	pos  int
+	// The values read so far.
+	count int
 }
 
 func parseJSON(text string) *jsonValue {
@@ -161,6 +167,9 @@ func (r *jsonReader) read(depth int) *jsonValue {
 		panic(jsonError(fmt.Sprintf("more than %d levels of nesting", maxTextDepth), r.pos))
 	}
 	r.skipWhiteSpace()
+	if r.count++; r.count > maxTextValues {
+		panic(jsonError(fmt.Sprintf("more than %d values", maxTextValues), r.pos))
+	}
 	if r.pos >= len(r.json) {
 		panic(jsonError("the text ends before a value", r.pos))
 	}
@@ -576,14 +585,14 @@ func writeJSON(w *jsonWriter, e *Element) {
 		}
 		return
 	case KindInteger:
-		w.raw(read(e.Integer()).String())
+		w.raw(read(e.integerText()))
 		return
 	case KindEnumerated:
 		// The name of the item; an item of a later version has none: its number.
 		if e.namedValue != "" {
 			w.string(e.namedValue)
 		} else {
-			w.raw(read(e.Integer()).String())
+			w.raw(read(e.integerText()))
 		}
 		return
 	case KindNull:
@@ -963,20 +972,38 @@ func (s *Schema) ElementOf(typeName string, value any) (*Element, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.DecodeNode(node, typeName, 0)
+	element, err := s.DecodeNode(node, typeName, 0)
+	if err != nil {
+		return nil, err
+	}
+	element.given = true
+	return element, nil
 }
 
 // ToJSON writes an element as JSON, with the JSON Encoding Rules (X.697); indented, on several
 // lines. Components that have their DEFAULT value are not written.
+//
+// An INTEGER of more than 4096 characters, which FromJSON would not read, is not written: the
+// error is a *ParseError.
 func (s *Schema) ToJSON(element *Element, indented bool) (string, error) {
 	if element == nil {
 		return "", valueErrorf("There is no element to write.")
 	}
 	w := &jsonWriter{indented: indented}
 	if err := writing(func() { writeJSON(w, element) }); err != nil {
-		return "", err
+		return "", notWritten(element, err)
 	}
 	return w.out.String(), nil
+}
+
+// notWritten gives the error of an element that can't be written as text. The values of a decoded
+// element came from the data: one that can't be written is an error of the data.
+func notWritten(element *Element, err error) error {
+	var value *ValueError
+	if !element.given && errors.As(err, &value) && !isParseError(err) {
+		return &ParseError{msg: err.Error(), cause: err}
+	}
+	return err
 }
 
 // FromJSON reads a value of a type from its JSON: the error is a *ParseError for a text that is

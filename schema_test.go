@@ -3,8 +3,11 @@ package miniber
 import (
 	"bytes"
 	"errors"
+	"io/fs"
 	"math"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -635,9 +638,53 @@ END`)
 	}
 }
 
+// seedModules gives the modules the tests read, to start fuzzing from: those of testdata, those
+// written in SchemaVectors.txt, those of the tests themselves.
+func seedModules(f *testing.F) []string {
+	f.Helper()
+	texts := []string{demoModule, tableModule, shopModule}
+	for _, folder := range []string{"testdata", filepath.Join("internal", "gentest", "modules")} {
+		err := filepath.WalkDir(folder, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".asn") {
+				return err
+			}
+			content, err := os.ReadFile(path)
+			texts = append(texts, string(content))
+			return err
+		})
+		if err != nil {
+			f.Fatal(err)
+		}
+	}
+	vectors, err := os.ReadFile(filepath.Join("testdata", "SchemaVectors.txt"))
+	if err != nil {
+		f.Fatal(err)
+	}
+	var module strings.Builder
+	for _, line := range strings.Split(strings.ReplaceAll(string(vectors), "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(line, "|") {
+			module.WriteString(strings.TrimPrefix(strings.TrimPrefix(line, "|"), " ") + "\n")
+		} else if module.Len() > 0 {
+			texts = append(texts, module.String())
+			module.Reset()
+		}
+	}
+	return texts
+}
+
+// FuzzParseSchema: whatever the text, ParseSchema gives a schema or a *SchemaError, and the types
+// of the schema decode and encode without a panic.
 func FuzzParseSchema(f *testing.F) {
-	f.Add(demoModule)
-	f.Add(tableModule)
+	for _, text := range seedModules(f) {
+		f.Add(text)
+	}
+	for _, body := range []string{
+		"B ::= SEQUENCE { b SEQUENCE { COMPONENTS OF B } }", "A ::= SEQUENCE { a A DEFAULT {} }", "A ::= OCTET STRING (CONTAINING A)",
+		"N ::= CLASS { &a CLASS { &b INTEGER } } T ::= BOOLEAN", "T ::= SEQUENCE OF T F ::= SET OF SEQUENCE OF F",
+		"B ::= SEQUENCE { b P{B} OPTIONAL } P{T} ::= SEQUENCE { COMPONENTS OF T }",
+	} {
+		f.Add(hostileModule(body))
+	}
 	f.Add("M DEFINITIONS AUTOMATIC TAGS ::= BEGIN A{T} ::= SEQUENCE { a T DEFAULT 1, ... } B ::= A{INTEGER (0..MAX)} END")
 	f.Fuzz(func(t *testing.T, text string) {
 		schema, err := ParseSchema(text)
@@ -661,6 +708,8 @@ func FuzzParseSchema(f *testing.F) {
 	})
 }
 
+// FuzzSchemaDecode: whatever the data, decoding gives an element or a *ParseError, and so does
+// writing the element again.
 func FuzzSchemaDecode(f *testing.F) {
 	demo, err := ParseSchema(demoModule, tableModule)
 	if err != nil {
@@ -677,11 +726,24 @@ func FuzzSchemaDecode(f *testing.F) {
 		for _, options := range []DecodeOptions{0, RequireDER | CheckConstraints} {
 			element, err := SchemaDecoder{Schema: demo, Options: options}.Decode(data, one)
 			if err != nil {
+				if !isParseError(err) {
+					t.Fatalf("%s: an error of another kind: %T %v", one.Name, err, err)
+				}
 				continue
 			}
 			_ = element.String()
+			// What can't be written of the element is in the data.
+			if _, err := demo.ToJSON(element, false); err != nil && !isParseError(err) {
+				t.Fatalf("%s: as JSON, an error of another kind: %T %v", one.Name, err, err)
+			}
+			if _, err := demo.ToXML(element, false); err != nil && !isParseError(err) {
+				t.Fatalf("%s: as XML, an error of another kind: %T %v", one.Name, err, err)
+			}
 			encoded, err := demo.EncodeElement(element, DER)
 			if err != nil {
+				if !isParseError(err) {
+					t.Fatalf("%s: encoding, an error of another kind: %T %v", one.Name, err, err)
+				}
 				continue
 			}
 			// What is written is read again, and written the same.

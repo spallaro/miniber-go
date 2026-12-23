@@ -3,6 +3,7 @@ package miniber
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"sync/atomic"
 )
@@ -18,7 +19,8 @@ import (
 // The readers (ReadInteger, ReadString...) don't check the tag of the node, so they work on
 // implicitly tagged values too; contents that are not valid give a *ParseError. They accept a nil
 // node, for which they give an error: the node a search didn't find can be read without a check
-// of its own.
+// of its own. The other methods accept a nil node too: it has no tag, no contents and no nodes,
+// and what is built from it is a node that holds the error.
 //
 // The functions that build nodes always return a node, so that they can be written one inside the
 // other. A value that can't be a node gives a node that holds the error: Err tells it, every node
@@ -52,24 +54,39 @@ type Node struct {
 }
 
 // TagNumber is the tag number (X.690 8.1.2).
-func (n *Node) TagNumber() int { return int(n.tagNumber) }
+func (n *Node) TagNumber() int {
+	if n == nil {
+		return 0
+	}
+	return int(n.tagNumber)
+}
 
 // Class is the class of the tag (X.690 8.1.2).
-func (n *Node) Class() Class { return n.class }
+func (n *Node) Class() Class {
+	if n == nil {
+		return ClassUniversal
+	}
+	return n.class
+}
 
 // Tag is the tag of the node: class and number.
-func (n *Node) Tag() Tag { return Tag{n.class, int(n.tagNumber)} }
+func (n *Node) Tag() Tag {
+	if n == nil {
+		return Tag{}
+	}
+	return Tag{n.class, int(n.tagNumber)}
+}
 
 // ContentType says whether the encoding is primitive or constructed (X.690 8.1.2).
 func (n *Node) ContentType() ContentType {
-	if n.constructed {
+	if n != nil && n.constructed {
 		return Constructed
 	}
 	return Primitive
 }
 
 // IsConstructed reports whether the encoding is constructed.
-func (n *Node) IsConstructed() bool { return n.constructed }
+func (n *Node) IsConstructed() bool { return n != nil && n.constructed }
 
 // Nodes gives the inner nodes: nil for a primitive node, and for a constructed node without
 // contents. All the methods of *Nodes accept nil, so n.Nodes().At(0) is nil when there is none.
@@ -120,35 +137,64 @@ func (n *Node) readLazy() (*Nodes, error) {
 }
 
 // Offset is the position of the node (its first identifier octet) in the decoded data.
-func (n *Node) Offset() int { return n.offset }
+func (n *Node) Offset() int {
+	if n == nil {
+		return 0
+	}
+	return n.offset
+}
 
 // Length is the length of the contents (X.690 8.1.3).
-func (n *Node) Length() int { return n.length }
+func (n *Node) Length() int {
+	if n == nil {
+		return 0
+	}
+	return n.length
+}
 
 // IndefiniteLength reports whether the length was encoded in the indefinite form (first length
 // octet 0x80, X.690 8.1.3.6). Length is then the length of the contents, without the
 // end-of-contents octets.
-func (n *Node) IndefiniteLength() bool { return n.indefinite }
+func (n *Node) IndefiniteLength() bool { return n != nil && n.indefinite }
 
 // IdentifierOctets gives the identifier octets (X.690 8.1.2), as they were in the data.
 func (n *Node) IdentifierOctets() []byte {
+	if n == nil {
+		return nil
+	}
 	return n.header[:n.idCount:n.idCount]
 }
 
 // LengthOctets gives the length octets (X.690 8.1.3), as they were in the data.
 func (n *Node) LengthOctets() []byte {
+	if n == nil {
+		return nil
+	}
 	return n.header[n.idCount:]
 }
 
 // Contents gives the contents octets (X.690 8.1.4). For a decoded node they are a part of the
 // decoded data, not a copy.
-func (n *Node) Contents() []byte { return n.contents }
+func (n *Node) Contents() []byte {
+	if n == nil {
+		return nil
+	}
+	return n.contents
+}
 
-// Err is the error of a node that could not be built; nil for every other node.
-func (n *Node) Err() error { return n.err }
+// Err is the error of a node that could not be built; nil for every other node, and for no node.
+func (n *Node) Err() error {
+	if n == nil {
+		return nil
+	}
+	return n.err
+}
 
 // String describes the node: 0x10 (30): Class=Universal, ContentType=Constructed, Length=3.
 func (n *Node) String() string {
+	if n == nil {
+		return "no node"
+	}
 	return fmt.Sprintf("0x%02X (%s): Class=%s, ContentType=%s, Length=%d",
 		n.tagNumber, hexOf(n.IdentifierOctets()), n.class, n.ContentType(), n.length)
 }
@@ -156,14 +202,10 @@ func (n *Node) String() string {
 // TryParseSubNodes tries to read the contents as nodes: some types carry a whole encoding in a
 // primitive value, e.g. the OCTET STRING of an X.509 extension. The node itself is not changed.
 // It gives the nodes found in the contents; false if the contents are not valid nodes (or the
-// options are not valid).
+// options are not valid). The limits are the default ones: Decoder.DecodeContents reads the
+// contents with limits of its own, and gives the error.
 func (n *Node) TryParseSubNodes(options DecodeOptions) (*Nodes, bool) {
-	if n.err != nil {
-		return nil, false
-	}
-	// The contents of a decoded node are read where they are, without copying them again; those
-	// of a node that was built never change.
-	nodes, err := readNodes(n.contents, n.offset+len(n.header), options|NoCopy, DefaultMaxDepth, NoNodeLimit)
+	nodes, err := Decoder{Options: options}.DecodeContents(n)
 	if err != nil {
 		return nil, false
 	}
@@ -216,6 +258,41 @@ func hexOf(octets []byte) string {
 		fmt.Fprintf(&text, "%02X", b)
 	}
 	return text.String()
+}
+
+// maxQuoted is the number of characters of a text of the data, or of a value, that a message
+// quotes: who writes the data doesn't choose the size of the errors.
+const maxQuoted = 64
+
+// shortText gives a text for a message: its first characters, and "..." if there are more. The
+// characters are counted as UTF-16 units, as the other MiniBer libraries count them: one that
+// takes two units is not cut in half.
+func shortText(text string) string {
+	if len(text) <= maxQuoted {
+		return text
+	}
+	units := 0
+	for i, r := range text {
+		size := 1
+		if r > 0xffff {
+			size = 2
+		}
+		if units+size > maxQuoted {
+			return text[:i] + "..."
+		}
+		units += size
+	}
+	return text
+}
+
+// shortNumber gives a number for a message: its first digits, and "..." if there are more. A
+// number of thousands of bits is told by its size: writing its digits takes time that is not
+// linear.
+func shortNumber(number *big.Int) string {
+	if number.BitLen() > 4096 {
+		return fmt.Sprintf("an INTEGER of %d octets", number.BitLen()/8+1)
+	}
+	return shortText(number.String())
 }
 
 // forMessage gives a text of the data for a message: its first characters, those that are not

@@ -29,6 +29,106 @@ type constraintContext struct {
 	depth    int
 	findType func(name string, module *Module) *Type
 	testType func(t *Type, value any, context *constraintContext) answer
+	// The answers found in this test for the types included, by type and value, each with what
+	// was not allowed.
+	answers map[answerKey]knownAnswer
+}
+
+type answerKey struct {
+	t     *Type
+	value any
+}
+
+type knownAnswer struct {
+	answer answer
+	reason string
+}
+
+// sliceKey stands for a slice in a key: the same octets in the same place.
+type sliceKey struct {
+	first  *byte
+	length int
+	unused int
+}
+
+// keyOfValue gives a value as the key of a map: the value itself, or what tells it from the
+// others. False for a value that can't be one.
+func keyOfValue(value any) (any, bool) {
+	switch v := value.(type) {
+	case nil, bool, string, *big.Int, *Element, *Node:
+		return value, true
+	case []byte:
+		return sliceKey{first: firstOf(v), length: len(v)}, true
+	case BitString:
+		return sliceKey{first: firstOf(v.Bytes), length: len(v.Bytes), unused: v.UnusedBits + 1}, true
+	}
+	return nil, false
+}
+
+func firstOf(octets []byte) *byte {
+	if len(octets) == 0 {
+		return nil
+	}
+	return &octets[0]
+}
+
+// known gives the answer found before for a type and a value.
+func (c *constraintContext) known(t *Type, value any) (answer, bool) {
+	key, ok := keyOfValue(value)
+	if !ok {
+		return answerUnknown, false
+	}
+	found, ok := c.answers[answerKey{t, key}]
+	if !ok {
+		return answerUnknown, false
+	}
+	if found.answer == answerNo {
+		c.reason = found.reason
+	}
+	return found.answer, true
+}
+
+func (c *constraintContext) remember(t *Type, value any, result answer) {
+	key, ok := keyOfValue(value)
+	if !ok {
+		return
+	}
+	if c.answers == nil {
+		c.answers = map[answerKey]knownAnswer{}
+	}
+	reason := ""
+	if result == answerNo {
+		reason = c.reason
+	}
+	c.answers[answerKey{t, key}] = knownAnswer{result, reason}
+}
+
+// addContained adds the types a constraint includes for the value itself (contained subtypes), in
+// the order they are written: not those for its size or for what is inside it.
+func addContained(c constraint, found []containedSubtype) []containedSubtype {
+	switch c := c.(type) {
+	case fromConstraint:
+		// The characters of a string of one character are the string.
+		return addContained(c.inner, found)
+	case containedSubtype:
+		return append(found, c)
+	case unionConstraint:
+		for _, part := range c.parts {
+			found = addContained(part, found)
+		}
+	case intersectionConstraint:
+		for _, part := range c.parts {
+			found = addContained(part, found)
+		}
+	case exceptConstraint:
+		if c.included != nil {
+			found = addContained(c.included, found)
+		}
+		return addContained(c.excluded, found)
+	case extensibleConstraint:
+		return addContained(c.root, found)
+	}
+	return found
 }
 
 // constraint tests a value: a *big.Int, a string, a bool, a []byte, a BitString, or the *Element

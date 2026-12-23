@@ -34,6 +34,12 @@ type Element struct {
 	containedType *Type
 	// UTCTime and GeneralizedTime, as written.
 	timeText string
+	// True for the element of a value given by the caller (ElementOf, the methods of a Codec that
+	// take a value): what can't be written of it is an error of the value, not of data.
+	given bool
+	// The nesting level of the node the value is in (the node of the element, inside its explicit
+	// tags): 1 for the outermost of the data.
+	depth int
 }
 
 func newElement(name string, typ, definition *Type, node *Node) *Element {
@@ -415,6 +421,29 @@ func (e *Element) write(sb *strings.Builder, indent int) {
 			e.definedValue.write(sb, indent)
 		}
 	}
+}
+
+// maxIntegerDigits is the number of characters an INTEGER can have as JSON or XML, written or
+// read: its digits, and the minus sign of a negative one.
+const maxIntegerDigits = 4096
+
+// No number of more octets is that short (256^1701 > 10^4096).
+const maxIntegerTextOctets = 1702
+
+// integerText gives the INTEGER or ENUMERATED as decimal digits, for JSON and XML. Writing the
+// digits of a number takes a time that grows with the square of its length: a number that the
+// readers would not take back is an error of the data, found before writing it.
+func (e *Element) integerText() (string, error) {
+	value, err := e.Integer()
+	if err != nil {
+		return "", err
+	}
+	if len(integerContents(value)) <= maxIntegerTextOctets {
+		if text := value.String(); len(text) <= maxIntegerDigits {
+			return text, nil
+		}
+	}
+	return "", parseErrorf("%s: the integer is too long to be written as text (more than %d characters).", e.name, maxIntegerDigits)
 }
 
 func (e *Element) valueText() string {

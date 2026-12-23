@@ -449,15 +449,13 @@ func (n *Node) ReadReal() (float64, error) {
 	if first < 1 || first > 3 {
 		return 0, n.errorf("invalid decimal REAL form 0x%02X", first)
 	}
-	// ISO 6093 allows a comma as the decimal mark, and leading spaces.
+	// ISO 6093 allows a comma as the decimal mark, and leading spaces. Nothing else is a number
+	// here: no space after it, no name of an infinity.
 	text := c[1:]
-	for len(text) > 0 && isWhiteSpace(text[0]) {
+	for len(text) > 0 && text[0] == ' ' {
 		text = text[1:]
 	}
-	for len(text) > 0 && isWhiteSpace(text[len(text)-1]) {
-		text = text[:len(text)-1]
-	}
-	if len(text) > 0 && len(text) <= 400 {
+	if len(text) <= 400 {
 		if value, ok := parseDecimal(strings.ReplaceAll(string(text), ",", ".")); ok {
 			return value, nil
 		}
@@ -556,28 +554,15 @@ func scaleByPowerOfTwo(value float64, power int64) float64 {
 	return value * math.Ldexp(1, int(power))
 }
 
-// The characters the other MiniBer libraries take for white space among the first 256.
-func isWhiteSpace(ch byte) bool {
-	return (ch >= 0x09 && ch <= 0x0d) || ch == 0x20 || ch == 0x85 || ch == 0xa0
-}
-
-// parseDecimal reads a decimal number: a sign, digits with a point somewhere, an exponent.
+// parseDecimal reads a decimal number of ISO 6093 (NR1, NR2, NR3): a sign, digits with a point
+// somewhere, an exponent.
 func parseDecimal(text string) (float64, bool) {
-	if isDecimal(text) {
-		// A value out of range comes back as zero or as an infinity, with an error that says so.
-		value, _ := strconv.ParseFloat(text, 64)
-		return value, true
+	if !isDecimal(text) {
+		return 0, false
 	}
-	// The names the other MiniBer libraries take for the values that are not numbers.
-	switch strings.ToLower(text) {
-	case "infinity", "+infinity":
-		return math.Inf(1), true
-	case "-infinity":
-		return math.Inf(-1), true
-	case "nan", "+nan", "-nan":
-		return math.NaN(), true
-	}
-	return 0, false
+	// A value out of range comes back as zero or as an infinity, with an error that says so.
+	value, _ := strconv.ParseFloat(text, 64)
+	return value, true
 }
 
 // isDecimal reports whether the text is a sign, digits with a point somewhere among them, and an

@@ -1,6 +1,7 @@
 package miniber
 
 import (
+	"fmt"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -26,13 +27,19 @@ const (
 	tokenEndOfText
 )
 
+// maxNumberDigits is the number of digits a number can have in a module.
+const maxNumberDigits = 4096
+
 // Characters are taken one UTF-16 unit at a time, as the other MiniBer libraries take them: lines
 // and columns are then the same everywhere.
 
 func isLetterUnit(ch uint16) bool { return unicode.IsLetter(rune(ch)) }
 func isUpperUnit(ch uint16) bool  { return unicode.Is(unicode.Lu, rune(ch)) }
 func isLowerUnit(ch uint16) bool  { return unicode.Is(unicode.Ll, rune(ch)) }
-func isDigitUnit(ch uint16) bool  { return unicode.Is(unicode.Nd, rune(ch)) }
+
+// The digits of ASN.1 are 0 to 9 (X.680 12.8): not the digits of other scripts.
+func isDigitUnit(ch uint16) bool { return ch >= '0' && ch <= '9' }
+
 func isLetterOrDigitUnit(ch uint16) bool {
 	return isLetterUnit(ch) || isDigitUnit(ch)
 }
@@ -198,6 +205,10 @@ func tokenize(source string) ([]*token, error) {
 			start := pos
 			for pos < len(text) && isDigitUnit(text[pos]) {
 				pos++
+			}
+			if pos-start > maxNumberDigits {
+				// Reading a number takes a time that grows with the square of its digits.
+				return nil, fail(fmt.Sprintf("A number of more than %d digits is not supported.", maxNumberDigits), tokenLine, tokenColumn)
 			}
 			add(tokenNumber, textOf(text[start:pos]))
 			continue

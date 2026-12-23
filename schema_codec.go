@@ -22,7 +22,9 @@ func (d SchemaDecoder) Decode(data []byte, t *Type) (*Element, error) {
 		return nil, valueErrorf("The schema and the type must be given.")
 	}
 	// The schema reads the nodes it needs at once: reading them later would only move the errors.
-	nodes, err := Decoder{Options: d.Options &^ Lazy, MaxDepth: d.MaxDepth, MaxNodes: d.MaxNodes}.Decode(data)
+	maxDepth, maxNodes := Decoder{MaxDepth: d.MaxDepth, MaxNodes: d.MaxNodes}.limits()
+	nodeCount := 0
+	nodes, err := readNodesAt(data, 0, d.Options&^Lazy, maxDepth, maxNodes, 1, &nodeCount)
 	if err != nil {
 		return nil, err
 	}
@@ -30,13 +32,20 @@ func (d SchemaDecoder) Decode(data []byte, t *Type) (*Element, error) {
 	case 0:
 		return nil, parseErrorf("No value in the data.")
 	case 1:
-		return d.DecodeNode(nodes.At(0), t)
+		// The limits hold for what is read later from the contents of a string too (CONTAINING).
+		return d.decodeNode(nodes.At(0), t, nodeCount)
 	}
 	return nil, parseErrorf("The data holds %d values, one expected (offset %d).", nodes.Len(), nodes.At(1).offset)
 }
 
-// DecodeNode decodes a node as a value of the type.
-func (d SchemaDecoder) DecodeNode(node *Node, t *Type) (element *Element, err error) {
+// DecodeNode decodes a node as a value of the type. MaxDepth and MaxNodes are the limits of what
+// is read from the contents of a string (CONTAINING), counted from the node.
+func (d SchemaDecoder) DecodeNode(node *Node, t *Type) (*Element, error) {
+	return d.decodeNode(node, t, 0)
+}
+
+// decodeNode decodes a node; nodeCount is the number of nodes read to have it.
+func (d SchemaDecoder) decodeNode(node *Node, t *Type, nodeCount int) (element *Element, err error) {
 	if d.Schema == nil || t == nil {
 		return nil, valueErrorf("The schema and the type must be given.")
 	}
@@ -54,9 +63,17 @@ func (d SchemaDecoder) DecodeNode(node *Node, t *Type) (element *Element, err er
 	if name == "" {
 		name = t.String()
 	}
+	maxDepth, maxNodes := Decoder{MaxDepth: d.MaxDepth, MaxNodes: d.MaxNodes}.limits()
+	if maxDepth < 1 {
+		return nil, valueErrorf("Maximum depth must be at least 1.")
+	}
+	if maxNodes < 1 {
+		return nil, valueErrorf("Maximum number of nodes must be at least 1.")
+	}
 	reader := &valueReader{
 		schema: d.Schema, strict: rules, isStrict: strict, definedBy: d.DefinedBy,
 		checkConstraints: d.Options&CheckConstraints != 0,
+		maxDepth:         maxDepth, maxNodes: maxNodes, nodeCount: nodeCount, depth: 1,
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -154,6 +171,10 @@ func (s *Schema) Encode(typeName string, value any, rules EncodingRules) ([]byte
 // EncodeElement encodes a decoded element again. With DER and CER the value is written in that
 // form, whatever the form it was decoded from. Elements are read-only: to change a value, give
 // Encode a map with the elements to keep and the new values.
+//
+// Decoding without RequireDER or RequireCER takes values that can't be written again, such as a
+// PrintableString with a character it doesn't have: the error is then a *ParseError, as it is of
+// the data.
 func (s *Schema) EncodeElement(element *Element, rules EncodingRules) ([]byte, error) {
 	if element == nil {
 		return nil, valueErrorf("There is no element to encode.")

@@ -108,8 +108,8 @@ func NewSetOf(nodes ...*Node) *Node {
 // Implicit gives a copy of this node with its tag replaced ([n] IMPLICIT): same contents, same
 // form. The copy shares contents and nodes with this node.
 func (n *Node) Implicit(tag Tag) *Node {
-	if n.err != nil {
-		return invalidNode(n.err)
+	if err := n.unusable(); err != nil {
+		return invalidNode(err)
 	}
 	if tag.Number < 0 {
 		return invalidNode(valueErrorf("Tag number can't be negative."))
@@ -149,8 +149,8 @@ func (n *Node) Explicit(tag Tag) *Node {
 
 // WithContents gives a primitive node with the same tag and the given contents.
 func (n *Node) WithContents(contents []byte) *Node {
-	if n.err != nil {
-		return invalidNode(n.err)
+	if err := n.unusable(); err != nil {
+		return invalidNode(err)
 	}
 	node := NewNode(n.Tag(), contents)
 	node.implicitBase = n.implicitBase
@@ -161,8 +161,8 @@ func (n *Node) WithContents(contents []byte) *Node {
 // replace, add or remove a node inside a tree. Length and contents are those of the new inner
 // nodes.
 func (n *Node) WithNodes(nodes ...*Node) *Node {
-	if n.err != nil {
-		return invalidNode(n.err)
+	if err := n.unusable(); err != nil {
+		return invalidNode(err)
 	}
 	node := newConstructed(n.Tag(), nodes, n.setOf)
 	node.implicitBase = n.implicitBase
@@ -374,12 +374,16 @@ func integerContents(value *big.Int) []byte {
 	return modulus.Add(modulus, value).FillBytes(make([]byte, count))
 }
 
+// maxOIDArcDigits is the number of digits of the largest number that MaxOIDSubidentifierOctets
+// octets hold (2^448 - 1).
+const maxOIDArcDigits = 135
+
 func oidContents(value string, relative bool) ([]byte, error) {
 	typeName := "OBJECT IDENTIFIER"
 	if relative {
 		typeName = "RELATIVE-OID"
 	}
-	invalid := func() error { return valueErrorf("Invalid %s %q.", typeName, value) }
+	invalid := func() error { return valueErrorf("Invalid %s %q.", typeName, shortText(value)) }
 	var arcs []*big.Int
 	for _, part := range strings.Split(value, ".") {
 		if part == "" || (len(part) > 1 && part[0] == '0') {
@@ -390,8 +394,9 @@ func oidContents(value string, relative bool) ([]byte, error) {
 				return nil, invalid()
 			}
 		}
-		// An arc of more digits than 64 octets can hold is too large, whatever it is.
-		if len(part) > 140 {
+		// An arc of more digits than 64 octets can hold (2^448 - 1 has 135) is too large, whatever
+		// it is: refused before it is read, which takes a time that is not linear.
+		if len(part) > maxOIDArcDigits {
 			return nil, valueErrorf("%s arc too large (maximum %d octets).", typeName, MaxOIDSubidentifierOctets)
 		}
 		arc, _ := new(big.Int).SetString(part, 10)

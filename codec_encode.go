@@ -26,9 +26,20 @@ func expected(path, what string, value any) *ValueError {
 // guardBuild gives a node just built, or stops with what is wrong with it and the path before.
 func guardBuild(path string, node *Node) *Node {
 	if err := node.Err(); err != nil {
-		panic(&ValueError{msg: path + ": " + err.Error()})
+		panic(buildFailure(path, err))
 	}
 	return node
+}
+
+// buildFailure gives what stops the building of a node. A node or an element given as a value can
+// hold decoded data that is not valid, which is found when the node around it is built: that is
+// the error of the data, as it is. Anything else is the value, with its path.
+func buildFailure(path string, err error) any {
+	var parse *ParseError
+	if errors.As(err, &parse) {
+		return parse
+	}
+	return &ValueError{msg: path + ": " + err.Error()}
 }
 
 // catchValue runs a function, and gives the error of a value that is not valid it stopped with.
@@ -56,11 +67,7 @@ func rawNode(value any, path, why string) *Node {
 		nodes, err := Decode(given, 0)
 		if err != nil {
 			// Bytes that are not an encoding: the error of the data, as it is.
-			var failure *ParseError
-			if errors.As(err, &failure) {
-				panic(failure)
-			}
-			panic(&ValueError{msg: path + ": " + err.Error()})
+			panic(buildFailure(path, err))
 		}
 		if nodes.Len() != 1 {
 			panic(&ValueError{msg: path + ": the bytes must hold exactly one encoded value."})
@@ -84,7 +91,7 @@ func toInteger(t *Type, value any, path string) *big.Int {
 				return n.Number
 			}
 		}
-		panic(&ValueError{msg: fmt.Sprintf("%s: %s is not a named number of %v.", path, name, t)})
+		panic(&ValueError{msg: fmt.Sprintf("%s: %s is not a named number of %v.", path, shortText(name), t)})
 	}
 	panic(expected(path, "an integer or a named number", value))
 }
@@ -108,7 +115,7 @@ func toBitString(t *Type, value any, path string) BitString {
 				}
 			}
 			if named == nil || named.Number == nil || named.Number.Sign() < 0 || named.Number.Cmp(big.NewInt(math.MaxInt32)) > 0 {
-				panic(&ValueError{msg: fmt.Sprintf("%s: %s is not a named bit of %v.", path, name, t)})
+				panic(&ValueError{msg: fmt.Sprintf("%s: %s is not a named bit of %v.", path, shortText(name), t)})
 			}
 			position := int(named.Number.Int64())
 			positions = append(positions, position)
@@ -312,7 +319,8 @@ type valueBuilder struct {
 func newValueBuilder(schema *Schema) *valueBuilder { return &valueBuilder{schema: schema} }
 
 // buildNode builds the node of a value; the error says what is not a value of the type: a
-// *ValueError, or a *ParseError for bytes given as an encoding that are not one.
+// *ValueError, or a *ParseError for bytes given as an encoding that are not one and for decoded
+// data given as a value (a node, an element) that is not valid.
 func (b *valueBuilder) buildNode(position *Type, value any, path string) (node *Node, err error) {
 	var failure *ValueError
 	if parse := catchParse(func() { failure = catchValue(func() { node = b.build(position, value, path) }) }); parse != nil {
@@ -358,8 +366,26 @@ func (b *valueBuilder) build(position *Type, value any, path string) *Node {
 	return body
 }
 
+// ofData runs the building of the value of a decoded element: what is wrong with it is in the data
+// the element was decoded from, and is the error of data.
+func ofData(run func() *Node) *Node {
+	defer func() {
+		if r := recover(); r != nil {
+			if value, ok := r.(*ValueError); ok {
+				panic(&ParseError{msg: value.msg, cause: value})
+			}
+			panic(r)
+		}
+	}()
+	return run()
+}
+
 func (b *valueBuilder) body(t, position *Type, value any, path string) *Node {
 	if element, ok := value.(*Element); ok {
+		if element != nil && !element.given {
+			// Decoding without the checks takes what building refuses: a "!" in a PrintableString.
+			return ofData(func() *Node { return b.body(t, position, fromElement(element), path) })
+		}
 		value = fromElement(element)
 	}
 	if choice, ok := value.(Choice); ok {
@@ -464,7 +490,7 @@ func (b *valueBuilder) body(t, position *Type, value any, path string) *Node {
 		}
 		c := componentNamed(t, name)
 		if c == nil {
-			panic(&ValueError{msg: fmt.Sprintf("%s: %s is not an alternative of %v.", path, alternative, t)})
+			panic(&ValueError{msg: fmt.Sprintf("%s: %s is not an alternative of %v.", path, shortText(alternative), t)})
 		}
 		return b.build(c.Type, chosen, path+"."+c.Name)
 	}
@@ -489,7 +515,7 @@ func (b *valueBuilder) body(t, position *Type, value any, path string) *Node {
 func (b *valueBuilder) encoded(t *Type, value any, path string) []byte {
 	octets, err := Encode(DER, b.build(t, value, path))
 	if err != nil {
-		panic(&ValueError{msg: path + ": " + err.Error()})
+		panic(buildFailure(path, err))
 	}
 	return octets
 }
@@ -503,7 +529,7 @@ func (b *valueBuilder) constructed(t *Type, value any, path string) *Node {
 	for _, given := range pairs {
 		name, known := componentName(t, given.name)
 		if !known {
-			panic(&ValueError{msg: fmt.Sprintf("%s: %s is not a component of %v.", path, given.name, t)})
+			panic(&ValueError{msg: fmt.Sprintf("%s: %s is not a component of %v.", path, shortText(given.name), t)})
 		}
 		values[name] = given.value
 	}
@@ -556,14 +582,33 @@ func (b *valueBuilder) buildComponents(t *Type, values map[string]any, path stri
 		}
 		inner := path + "." + c.Name
 		built := b.build(c.Type, b.withTable(c, v, inner), inner)
-		if c.DefaultValue != nil && isStructuredDefault(definition) {
-			if sameAs := defaultNodeOf(b.schema, c); sameAs != nil && sameEncoding(sameAs, built) {
+		if c.DefaultValue != nil {
+			given, isTime := timeGiven(definition, v)
+			if isTheDefault(b.schema, c, built, given, isTime) {
 				continue
 			}
 		}
 		nodes = append(nodes, built)
 	}
 	return nodes
+}
+
+// timeGiven gives the time a value given for a UTCTime or GeneralizedTime is, to compare with the
+// DEFAULT.
+func timeGiven(definition *Type, value any) (time.Time, bool) {
+	if definition == nil || definition.Kind != KindTime {
+		return time.Time{}, false
+	}
+	if element, ok := value.(*Element); ok && element != nil {
+		value = element.value
+	}
+	switch given := value.(type) {
+	case time.Time:
+		return given, true
+	case string:
+		return timeOfText(definition, given)
+	}
+	return time.Time{}, false
 }
 
 // withTable gives a value whose type the object set gives, for the value of another component:

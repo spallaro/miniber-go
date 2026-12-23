@@ -170,6 +170,84 @@ func TestSignedData(t *testing.T) {
 }
 `
 
+// Modules that are valid and not usual: types that are lists of themselves, a comment that goes on
+// after a carriage return, a name that is not ASCII, octets that are not UTF-8, a string with what
+// a Go raw string can't hold.
+var oddModules = map[string]string{
+	"lists.asn": "Lists DEFINITIONS ::= BEGIN\n T ::= SEQUENCE OF T\n F ::= SET OF SEQUENCE OF F\n A ::= SEQUENCE OF B\n B ::= SET OF A\n" +
+		" V ::= W\n W ::= SEQUENCE OF V\n L{X} ::= SEQUENCE OF X\n P ::= L{P}\nEND\n",
+	"cr.asn":  "Cr DEFINITIONS ::= BEGIN -- a\rFlag ::= INTEGER\n Flag ::= BOOLEAN END",
+	"uni.asn": "Ünï DEFINITIONS ::= BEGIN -- \xff \x00\r\n Odd ::= SEQUENCE { a UTF8String DEFAULT \"a\r\nb\x00`\rc\" }\r\nEND\r\n",
+}
+
+const oddTest = `package odd
+
+import (
+	"encoding/hex"
+	"reflect"
+	"testing"
+
+	miniber "github.com/spallaro/miniber-go/v4"
+)
+
+func roundTrip[V any](t *testing.T, codec *miniber.Codec[V], value V, want string) {
+	t.Helper()
+	data, err := codec.Encode(value, miniber.DER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hex.EncodeToString(data); got != want {
+		t.Fatalf("%T is encoded as %s", value, got)
+	}
+	back, err := codec.Decode(data, miniber.RequireDER)
+	if err != nil || !reflect.DeepEqual(back, value) {
+		t.Fatalf("%T is decoded as %v: %v", value, back, err)
+	}
+	json, err := codec.ToJSON(value, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back, err = codec.FromJSON(json, 0); err != nil || !reflect.DeepEqual(back, value) {
+		t.Fatalf("%T is read from %s as %v: %v", value, json, back, err)
+	}
+	xml, err := codec.ToXML(value, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back, err = codec.FromXML(xml, 0); err != nil || !reflect.DeepEqual(back, value) {
+		t.Fatalf("%T is read from %s as %v: %v", value, xml, back, err)
+	}
+}
+
+func TestListsOfThemselves(t *testing.T) {
+	roundTrip(t, TCodec, T{T{}, T{T{}, T{}}}, "30083000300430003000")
+	roundTrip(t, FCodec, F{{}, {F{}, F{{}}}}, "310a3000300631003102"+"3000")
+	roundTrip(t, ACodec, A{B{}, B{A{}, A{B{}}}}, "300a3100310630003002"+"3100")
+	roundTrip(t, BCodec, B{A{B{}}}, "310430023100")
+	roundTrip(t, WCodec, W{V{}, W{V{}}}, "30063000300230"+"00")
+	roundTrip(t, VCodec, V{W{}}, "30023000")
+	roundTrip(t, PCodec, P{P{P{}}}, "3004300230"+"00")
+	if json, err := TCodec.ToJSON(T{T{}, T{T{}, T{}}}, false); err != nil || json != "[[],[[],[]]]" {
+		t.Fatalf("%s, %v", json, err)
+	}
+}
+
+// The schema in the code is the one the code was written from.
+func TestSchemaOfTheCode(t *testing.T) {
+	if flag, err := FlagCodec.Decode([]byte{0x01, 0x01, 0xFF}, miniber.RequireDER); err != nil || !flag {
+		t.Fatalf("%v, %v", flag, err)
+	}
+	// The DEFAULT, with its line end of two characters and what a raw string of Go can't hold.
+	odd, err := OddCodec.Decode([]byte{0x30, 0x00}, 0)
+	if err != nil || odd.A == nil || *odd.A != "a\r\nb\x00` + "`" + `\rc" {
+		t.Fatalf("%+v, %v", odd, err)
+	}
+	if Schema().Module("Ünï") == nil {
+		t.Fatal("the module with a name that is not ASCII")
+	}
+}
+`
+
 // The generated Go for all the modules of the tests compiles, and decodes and encodes real data.
 // It needs the go command, and takes some time: not with -short.
 func TestGeneratedCodeCompilesAndWorks(t *testing.T) {
@@ -198,7 +276,7 @@ func TestGeneratedCodeCompilesAndWorks(t *testing.T) {
 			filepath.Join(modules, "Rfc5083"), filepath.Join(testdata, "TestModules"), "--out", target, "--package", "all",
 		}, variant.extra...)
 		code, said, errors := command(args...)
-		if code != 0 || said != "45 files written in "+target+".\n" {
+		if code != 0 || said != "46 files written in "+target+".\n" {
 			t.Fatalf("exit %d, said %q, errors %q", code, said, errors)
 		}
 		for _, line := range strings.Split(strings.TrimSpace(errors), "\n") {
@@ -208,6 +286,27 @@ func TestGeneratedCodeCompilesAndWorks(t *testing.T) {
 		}
 	}
 	if err := os.WriteFile(filepath.Join(work, "all", "all_test.go"), []byte(generatedTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	odd := filepath.Join(work, "oddmodules")
+	if err := os.Mkdir(odd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range oddModules {
+		if err := os.WriteFile(filepath.Join(odd, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(work, "odd")
+	if code, said, errors := command("generate", odd, "--out", target); code != 0 || said != "4 files written in "+target+".\n" || errors != "" {
+		t.Fatalf("exit %d, said %q, errors %q", code, said, errors)
+	}
+	for _, name := range []string{"schema_asn1.go", "lists_asn1.go", "cr_asn1.go", "n__asn1.go"} {
+		if _, err := os.Stat(filepath.Join(target, name)); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(target, "odd_test.go"), []byte(oddTest), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	module := "module generated\n\ngo 1.23\n\nrequire github.com/spallaro/miniber-go/v4 v4.0.0\n\nreplace github.com/spallaro/miniber-go/v4 => " +
@@ -223,7 +322,7 @@ func TestGeneratedCodeCompilesAndWorks(t *testing.T) {
 			t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, output)
 		}
 	}
-	for _, folder := range []string{"all", "all64"} {
+	for _, folder := range []string{"all", "all64", "odd"} {
 		run := exec.Command("gofmt", "-l", filepath.Join(work, folder))
 		if output, err := run.CombinedOutput(); err == nil && len(bytes.TrimSpace(output)) > 0 {
 			t.Errorf("files that are not as gofmt writes them:\n%s", output)

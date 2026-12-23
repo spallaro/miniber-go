@@ -639,6 +639,10 @@ func vectorCases(t *testing.T) []vectorCase {
 }
 
 func runVectors(t *testing.T, prefix string, action func(text string) []string) {
+	runVectorsOf(t, prefix, 100, action)
+}
+
+func runVectorsOf(t *testing.T, prefix string, atLeast int, action func(text string) []string) {
 	count := 0
 	for _, item := range vectorCases(t) {
 		if !strings.HasPrefix(item.text, prefix) {
@@ -663,9 +667,45 @@ func runVectors(t *testing.T, prefix string, action func(text string) []string) 
 			return
 		}
 	}
-	if count <= 100 {
+	if count <= atLeast {
 		t.Errorf("only %d cases found", count)
 	}
+}
+
+// "> headers" is data decoded without the contents and with the strict rules.
+func TestHeadersVectors(t *testing.T) {
+	runVectorsOf(t, "> headers ", 40, func(text string) []string {
+		data, err := hexBytes(strings.Split(text, " "))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []string{"noData.der: " + strict(data, NoData|RequireDER), "noData.cer: " + strict(data, NoData|RequireCER)}
+	})
+}
+
+// "> contents depth nodes" is a value whose contents are read as nodes, with the limits given.
+func TestContentsVectors(t *testing.T) {
+	runVectorsOf(t, "> contents ", 6, func(text string) []string {
+		parts := strings.Split(text, " ")
+		maxDepth, _ := strconv.Atoi(parts[0])
+		maxNodes, _ := strconv.Atoi(parts[1])
+		data, err := hexBytes(parts[2:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes, err := Decode(data, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inner, err := Decoder{MaxDepth: maxDepth, MaxNodes: maxNodes}.DecodeContents(nodes.At(0))
+		if err != nil {
+			if !isParseError(err) {
+				t.Errorf("%s: %T %v", text, err, err)
+			}
+			return []string{"contents: no"}
+		}
+		return []string{fmt.Sprintf("contents: %d", inner.Len())}
+	})
 }
 
 func TestDecodeVectors(t *testing.T) {

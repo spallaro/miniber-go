@@ -255,13 +255,15 @@ func (p *parser) parseImports() {
 // Assignments.
 // ---------------------------------------------------------------
 
-func (p *parser) isPending(name string) bool {
-	for _, set := range p.module.pendingSets {
-		if set.name == name {
-			return true
-		}
+func (p *parser) isPending(name string) bool { return p.module.pendingSetNames[name] }
+
+func (p *parser) addPending(set *pendingSet) {
+	module := p.module
+	module.pendingSets = append(module.pendingSets, set)
+	if module.pendingSetNames == nil {
+		module.pendingSetNames = map[string]bool{}
 	}
-	return false
+	module.pendingSetNames[set.name] = true
 }
 
 func (p *parser) parseAssignment() {
@@ -395,7 +397,7 @@ func (p *parser) parseAssignmentCore(start int, first *token) {
 				governorModule = p.peek(1).text
 			}
 			p.pos += after + 1
-			module.pendingSets = append(module.pendingSets, &pendingSet{name: first.text, governor: governor,
+			p.addPending(&pendingSet{name: first.text, governor: governor,
 				governorModule: governorModule, bodyStart: p.pos, line: first.line, column: first.column, governorArguments: -1})
 			module.unsupportedNames[first.text] = true // not a type either
 			p.skipBalanced("{", "}")
@@ -416,7 +418,7 @@ func (p *parser) parseAssignmentCore(start int, first *token) {
 			}
 			if closing+2 < len(tokens) && tokens[closing+1].is("::=") && tokens[closing+2].is("{") &&
 				!module.types.has(first.text) && !module.classes.has(first.text) && !p.isPending(first.text) {
-				module.pendingSets = append(module.pendingSets, &pendingSet{name: first.text, governor: p.peek(1).text,
+				p.addPending(&pendingSet{name: first.text, governor: p.peek(1).text,
 					bodyStart: closing + 2, line: first.line, column: first.column, governorArguments: p.pos + 2})
 				module.unsupportedNames[first.text] = true
 				p.pos = closing + 2
@@ -2136,6 +2138,10 @@ func int32Of(text string) (int, bool) {
 // every component can be given, and found.
 func nameUnnamed(components []*Component) {
 	first := true
+	// The names taken, and for each name given here the next number to try: found once, not
+	// looked for again among all the components for each one.
+	var names map[string]bool
+	var next map[string]int
 	for _, c := range components {
 		if c.Name != "" || c.componentsOf != nil {
 			continue
@@ -2151,18 +2157,22 @@ func nameUnnamed(components []*Component) {
 		typeName = typeName[strings.LastIndex(typeName, ".")+1:]
 		units := utf16.Encode([]rune(typeName))
 		baseName := strings.ToLower(string(utf16.Decode(units[:1]))) + string(utf16.Decode(units[1:]))
-		name := baseName
-		taken := func() bool {
+		if names == nil {
+			names, next = map[string]bool{}, map[string]int{}
 			for _, other := range components {
-				if other.Name == name {
-					return true
-				}
+				names[other.Name] = true
 			}
-			return false
 		}
-		for n := 2; taken(); n++ {
+		name := baseName
+		n := next[baseName]
+		if n == 0 {
+			n = 2
+		}
+		for ; names[name]; n++ {
 			name = fmt.Sprintf("%s%d", baseName, n)
 		}
+		next[baseName] = n
 		c.Name = name
+		names[name] = true
 	}
 }

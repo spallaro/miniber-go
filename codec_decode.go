@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"time"
 )
 
 // maxContainedDepth: contents constraints inside contents constraints, the levels the data can
@@ -66,6 +67,17 @@ type valueReader struct {
 	frames []*decodeFrame
 	// The components whose DEFAULT value is being read, the innermost last.
 	defaulting []*Component
+	// The limits of the call, and the nodes read so far: they hold for the nodes read from the
+	// contents of a string as well (CONTAINING).
+	maxDepth, maxNodes, nodeCount int
+	// The nesting level of the node given to decode: 1 for the outermost.
+	depth int
+}
+
+// at says the nesting level of the node decoded next.
+func (d *valueReader) at(depth int) *valueReader {
+	d.depth = depth
+	return d
 }
 
 func (d *valueReader) decode(position *Type, node *Node, name, path string) *Element {
@@ -115,7 +127,8 @@ func (d *valueReader) decodeContained(element *Element, t *Type, path string) {
 		} else if d.isStrict && d.strict == CER {
 			options = RequireCER
 		}
-		nodes, err := Decode(contents, options)
+		// The nodes in the contents are one level inside the string, and count with the others.
+		nodes, err := readNodesAt(contents, 0, options, d.maxDepth, d.maxNodes, element.depth+1, &d.nodeCount)
 		if err != nil {
 			if parse, ok := err.(*ParseError); ok {
 				panic(parse)
@@ -125,13 +138,19 @@ func (d *valueReader) decodeContained(element *Element, t *Type, path string) {
 		if nodes.Len() != 1 {
 			panic(decodeError(path, fmt.Sprintf("the contents must be one value of %v, found %d", t, nodes.Len()), element.node))
 		}
-		element.definedValue = d.decode(t, nodes.At(0), element.name, path)
+		element.definedValue = d.at(element.depth+1).decode(t, nodes.At(0), element.name, path)
 	})
 	d.containedDepth--
 	if failure == nil {
 		return
 	}
 	switch {
+	case isLimitError(failure):
+		// Beyond the limits of the call: an error of the data in every mode.
+		if strings.HasPrefix(failure.msg, path) {
+			panic(failure)
+		}
+		panic(&ParseError{msg: path + ": " + failure.msg, cause: failure})
 	case !d.checkConstraints:
 		element.definedValue = nil
 	case strings.HasPrefix(failure.msg, path):
@@ -226,8 +245,9 @@ func (d *valueReader) decodeOpen(element *Element, t *Type, path string) {
 	if !ok || element.definedValue != nil {
 		return
 	}
-	if failure := catchParse(func() { element.definedValue = d.decode(t, value, element.name, path) }); failure != nil {
-		if d.checkConstraints {
+	failure := catchParse(func() { element.definedValue = d.at(element.depth).decode(t, value, element.name, path) })
+	if failure != nil {
+		if d.checkConstraints || isLimitError(failure) {
 			panic(failure)
 		}
 		element.definedValue = nil
@@ -238,6 +258,7 @@ func (d *valueReader) decodeValue(position *Type, node *Node, name, path string)
 	// Tags of the position and of the references behind it, outermost first.
 	t := position
 	n := node
+	level := d.depth        // of n: one more at every explicit tag
 	matched := false        // the outermost tag of the next level was replaced by an implicit tag
 	var ranges []*Type      // value ranges written at the position or at a reference behind it
 	var constrained []*Type // the same, for CheckConstraints
@@ -271,6 +292,7 @@ func (d *valueReader) decodeValue(position *Type, node *Node, name, path string)
 					panic(decodeError(path, fmt.Sprintf("the explicit tag %v must hold exactly one value", tag), n))
 				}
 				n = inner.At(0)
+				level++
 				matched = false
 			} else {
 				matched = true
@@ -283,6 +305,7 @@ func (d *valueReader) decodeValue(position *Type, node *Node, name, path string)
 	}
 	definition := t
 	element := newElement(name, position, definition, node)
+	element.depth = level
 	if definition.Kind == KindChoice {
 		d.decodeChoice(element, definition, n, path)
 		d.checkAgainstConstraints(constrained, element, path, n)
@@ -378,7 +401,8 @@ func (d *valueReader) decodeChoice(element *Element, t *Type, n *Node, path stri
 	for _, c := range t.Components {
 		if canStart(d.schema, c.Type, n) {
 			element.choice, element.hasChoice = c.Name, true
-			element.chosen = d.decode(c.Type, n, c.Name, path+"."+c.Name)
+			// The alternative is the same node.
+			element.chosen = d.at(element.depth).decode(c.Type, n, c.Name, path+"."+c.Name)
 			return
 		}
 	}
@@ -419,7 +443,7 @@ func (d *valueReader) decodeSequence(element *Element, t *Type, n *Node, path st
 		}
 		switch {
 		case i < len(children) && canStart(d.schema, c.Type, children[i]):
-			field := d.decode(c.Type, children[i], c.Name, path+"."+c.Name)
+			field := d.at(element.depth+1).decode(c.Type, children[i], c.Name, path+"."+c.Name)
 			d.checkNotDefault(c, field, path, children[i])
 			frame.fields = append(frame.fields, field)
 			i++
@@ -468,7 +492,7 @@ func (d *valueReader) decodeSet(element *Element, t *Type, n *Node, path string)
 			unknown = append(unknown, child)
 			continue
 		}
-		field := d.decode(c.Type, child, c.Name, path+"."+c.Name)
+		field := d.at(element.depth+1).decode(c.Type, child, c.Name, path+"."+c.Name)
 		d.checkNotDefault(c, field, path, child)
 		found[c] = field
 		frame.fields = append(frame.fields, field)
@@ -520,7 +544,7 @@ func (d *valueReader) decodeOf(element *Element, t *Type, n *Node, path string) 
 	itemName := itemNameOf(t)
 	items := make([]*Element, 0, len(children))
 	for i, child := range children {
-		items = append(items, d.decode(t.ElementType, child, itemName, fmt.Sprintf("%s[%d]", path, i)))
+		items = append(items, d.at(element.depth+1).decode(t.ElementType, child, itemName, fmt.Sprintf("%s[%d]", path, i)))
 	}
 	// X.690 11.6: DER and CER put SET OF components in the order of their encodings.
 	if t.Kind == KindSetOf && d.isStrict {
@@ -544,13 +568,9 @@ func (d *valueReader) checkNotDefault(c *Component, field *Element, path string,
 	if !d.isStrict || c.DefaultValue == nil {
 		return
 	}
-	definition := c.Type.Resolve()
-	var sameAs *Node
-	if isStructuredDefault(definition) {
-		sameAs = defaultNodeOf(d.schema, c)
-	}
-	simple, _ := defaultValueOf(definition, c.DefaultValue)
-	if sameValue(simple, field.value, hasNamedBits(c.Type)) || sameAs != nil && sameEncoding(sameAs, node) {
+	simple, _ := defaultValueOf(c.Type.Resolve(), c.DefaultValue)
+	given, isTime := field.value.(time.Time)
+	if sameValue(simple, field.value, hasNamedBits(c.Type)) || isTheDefault(d.schema, c, node, given, isTime) {
 		panic(decodeError(path+"."+c.Name, fmt.Sprintf("Not valid %s: a value equal to the DEFAULT must not be encoded (11.5)",
 			rulesName(d.strict)), node))
 	}
@@ -581,7 +601,7 @@ func (d *valueReader) resolveDefinedBy(fields []*Element, path string) {
 			}
 		}
 		if t := d.definedBy[key]; key != "" && t != nil {
-			field.definedValue = d.decode(t, value, field.name, path+"."+field.name)
+			field.definedValue = d.at(field.depth).decode(t, value, field.name, path+"."+field.name)
 		}
 	}
 }
@@ -665,7 +685,10 @@ func defaultElement(c *Component, schema *Schema, reading []*Component) *Element
 		if node := defaultNodeOf(schema, c); node != nil {
 			// The value is read from its node, as one in the data is: so it has all of an element.
 			var read *Element
-			decoder := &valueReader{schema: schema, defaulting: append(reading[:len(reading):len(reading)], c)}
+			decoder := &valueReader{
+				schema: schema, defaulting: append(reading[:len(reading):len(reading)], c),
+				maxDepth: DefaultMaxDepth, maxNodes: NoNodeLimit, depth: 1,
+			}
 			if catchParse(func() { read = decoder.decode(c.Type, node, c.Name, c.Name) }) == nil {
 				read.isDefault = true
 				return read
