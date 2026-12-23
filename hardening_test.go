@@ -395,6 +395,8 @@ func TestXMLThatIsNotXML(t *testing.T) {
 	for xml, want := range map[string]string{
 		declaration + "\n<S>a</S>":             "a",
 		"<?xml-stylesheet a?><S>a<?xmlx?></S>": "a",
+		`<?xml-stylesheet href="a"?><S>a</S>`:  "a",
+		`<?pi version="9"?><S>a</S>`:           "a",
 		" <?x ml?><S>a<?xm?><?xmll b?></S>":    "a",
 		"<S>a]] >b]>c]]&gt;d</S>":              "a]] >b]>c]]>d",
 		"<S><![CDATA[a]]]]><![CDATA[>b]]></S>": "a]]>b",
@@ -629,5 +631,84 @@ func TestElementThatCantBeEncodedAgain(t *testing.T) {
 	var value *ValueError
 	if _, err := schema.Encode("P", "!", DER); !errors.As(err, &value) || err.Error() != "P: Character '!' (U+0021) is not allowed in PrintableString." {
 		t.Errorf("a value: %T %v", err, err)
+	}
+}
+
+// The XML declaration is read, not passed over: the version, which is 1.0, then the encoding and
+// standalone, each once and in this order.
+func TestXMLDeclaration(t *testing.T) {
+	schema, err := ParseSchema(hostileModule("S ::= UTF8String"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, declaration := range []string{
+		`<?xml version="1.0"?>`,
+		`<?xml version='1.0'?>`,
+		`<?xml  version = "1.0" ?>`,
+		"<?xml\tversion=\"1.0\"\n?>",
+		`<?xml version="1.0" encoding="UTF-8"?>`,
+		`<?xml version="1.0" encoding='utf-16'?>`,
+		`<?xml version="1.0" encoding=""?>`,
+		`<?xml version="1.0" encoding="no-such-encoding"?>`,
+		`<?xml version="1.0" encoding="ISO-8859-1" ?>`,
+		`<?xml version="1.0" standalone="yes"?>`,
+		`<?xml version="1.0" standalone='no'?>`,
+		`<?xml version='1.0' encoding='UTF-8' standalone='yes'?>`,
+		"<?xml version=\"1.0\"\r\n encoding = \"UTF-8\"\tstandalone = \"no\" ?>",
+	} {
+		element, err := schema.FromXML(declaration+"<S>a</S>", "S", 0)
+		if err != nil {
+			t.Errorf("%s: %v", declaration, err)
+			continue
+		}
+		if text, _ := element.Text(); text != "a" {
+			t.Errorf("%s: got %q", declaration, text)
+		}
+	}
+	for declaration, want := range map[string]string{
+		`<?xml version="1.1"?>`:                                 "the version of XML must be 1.0 (line 1, position 16)",
+		`<?xml version="2.0"?>`:                                 "the version of XML must be 1.0",
+		`<?xml version="1.00"?>`:                                "the version of XML must be 1.0",
+		`<?xml version=""?>`:                                    "the version of XML must be 1.0",
+		`<?xml?>`:                                               "the XML declaration has no version (line 1, position 6)",
+		`<?xml ?>`:                                              "the XML declaration has no version (line 1, position 7)",
+		`<?xml encoding="UTF-8"?>`:                              "version expected in the XML declaration (line 1, position 7)",
+		`<?xml standalone="yes"?>`:                              "version expected in the XML declaration",
+		`<?xml version="1.0" standalone="maybe"?>`:              "standalone must be yes or no (line 1, position 33)",
+		`<?xml version="1.0" standalone="YES"?>`:                "standalone must be yes or no",
+		`<?xml version="1.0" standalone="yes" encoding="a"?>`:   `"?>" expected in the XML declaration (line 1, position 38)`,
+		`<?xml version="1.0" foo="bar"?>`:                       `encoding, standalone or "?>" expected in the XML declaration (line 1, position 21)`,
+		`<?xml foo="bar" version="1.0"?>`:                       "version expected in the XML declaration",
+		`<?xml version="1.0" version="1.0"?>`:                   `encoding, standalone or "?>" expected in the XML declaration`,
+		`<?xml version="1.0" encoding="a" encoding="a"?>`:       `standalone or "?>" expected in the XML declaration`,
+		`<?xml version="1.0" standalone="no" standalone="no"?>`: `"?>" expected in the XML declaration`,
+		`<?xml version="1.0" versions="1.0"?>`:                  `encoding, standalone or "?>" expected in the XML declaration`,
+		`<?xml version="1.0"encoding="UTF-8"?>`:                 "white space expected in the XML declaration (line 1, position 20)",
+		`<?xml version="1.0" encoding="UTF-8"standalone="no"?>`: "white space expected in the XML declaration",
+		`<?xml version=1.0?>`:                                   "a value in quotes expected in the XML declaration (line 1, position 15)",
+		`<?xml version="1.0'?>`:                                 "a value of the XML declaration is not closed (line 1, position 15)",
+		`<?xml version='1.0"?>`:                                 "a value of the XML declaration is not closed",
+		`<?xml version="1.0?>`:                                  "a value of the XML declaration is not closed",
+		`<?xml version?>`:                                       `"=" expected in the XML declaration (line 1, position 14)`,
+		`<?xml version "1.0"?>`:                                 `"=" expected in the XML declaration`,
+		`<?xml version="1.0" garbage?>`:                         `encoding, standalone or "?>" expected in the XML declaration (line 1, position 21)`,
+		`<?xml version="1.0" ?`:                                 `encoding, standalone or "?>" expected in the XML declaration`,
+		`<?xml version="1.0"`:                                   "white space expected in the XML declaration",
+		`<?xml version="1.0" >`:                                 `encoding, standalone or "?>" expected in the XML declaration`,
+		`<?XML version="1.0"?>`:                                 "an XML declaration is only allowed at the start of the text",
+		`<?Xml version="1.0"?>`:                                 "an XML declaration is only allowed at the start of the text",
+	} {
+		_, err := schema.FromXML(declaration+"<S>a</S>", "S", 0)
+		var failure *ParseError
+		if !errors.As(err, &failure) || !strings.HasPrefix(err.Error(), "Invalid XML: ") || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: got %v, want %s", declaration, err, want)
+		}
+	}
+	// A text that ends in the declaration.
+	for _, text := range []string{"<?xml", "<?xml ", `<?xml version="1.0"`, `<?xml version="1.0" `} {
+		_, err := schema.FromXML(text, "S", 0)
+		if !isParseError(err) || !strings.HasPrefix(err.Error(), "Invalid XML: XML declaration not closed (line 1, position ") {
+			t.Errorf("%s: got %v", text, err)
+		}
 	}
 }

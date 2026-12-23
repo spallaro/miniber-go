@@ -180,7 +180,85 @@ func (r *xmlReader) instruction() {
 	if end == r.pos+3 && strings.EqualFold(stringOfUnits(r.xml[r.pos:end]), "xml") && (at != 0 || !r.startsWith("xml")) {
 		panic(r.error("an XML declaration is only allowed at the start of the text", at))
 	}
+	if end == r.pos+3 && r.startsWith("xml") {
+		r.pos = end
+		r.declaration()
+		return
+	}
 	r.skipTo("?>", "processing instruction")
+}
+
+// declaration reads the XML declaration, after its name (XML 2.8): the version, which is 1.0;
+// then the encoding, whatever it is, as the text is characters already; then standalone, yes or
+// no. Each is written once, in this order, with white space before it.
+func (r *xmlReader) declaration() {
+	const version, encoding, standalone = 0, 1, 2
+	names := []string{"version", "encoding", "standalone"}
+	next := version
+	for {
+		spaceAt := r.pos
+		r.skipSpace()
+		if r.startsWith("?>") {
+			if next == version {
+				panic(r.error("the XML declaration has no version", r.pos))
+			}
+			r.pos += 2
+			return
+		}
+		if r.pos >= len(r.xml) {
+			panic(r.error("XML declaration not closed", r.pos))
+		}
+		if r.pos == spaceAt {
+			panic(r.error("white space expected in the XML declaration", r.pos))
+		}
+		found := -1
+		for i := next; i < len(names); i++ {
+			if r.startsWith(names[i]) && !isNameChar(r.unit(r.pos+len(names[i]))) {
+				found = i
+				break
+			}
+		}
+		if found < 0 || next == version && found != version {
+			expected := "version"
+			if next != version {
+				expected = `encoding, standalone or "?>"`
+				if next == standalone {
+					expected = `standalone or "?>"`
+				} else if next > standalone {
+					expected = `"?>"`
+				}
+			}
+			panic(r.error(expected+" expected in the XML declaration", r.pos))
+		}
+		r.pos += len(names[found])
+		r.skipSpace()
+		if r.unit(r.pos) != '=' {
+			panic(r.error(`"=" expected in the XML declaration`, r.pos))
+		}
+		r.pos++
+		r.skipSpace()
+		quote := r.unit(r.pos)
+		if r.pos >= len(r.xml) || quote != '"' && quote != '\'' {
+			panic(r.error("a value in quotes expected in the XML declaration", r.pos))
+		}
+		start := r.pos + 1
+		closing := start
+		for closing < len(r.xml) && r.xml[closing] != quote {
+			closing++
+		}
+		if closing >= len(r.xml) {
+			panic(r.error("a value of the XML declaration is not closed", r.pos))
+		}
+		value := stringOfUnits(r.xml[start:closing])
+		switch {
+		case found == version && value != "1.0":
+			panic(r.error("the version of XML must be 1.0", start))
+		case found == standalone && value != "yes" && value != "no":
+			panic(r.error("standalone must be yes or no", start))
+		}
+		r.pos = closing + 1
+		next = found + 1
+	}
 }
 
 func (r *xmlReader) name() string {
