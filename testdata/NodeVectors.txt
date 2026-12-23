@@ -3625,7 +3625,7 @@ none: 1
     @2 [UNIVERSAL 0] P 0 00/00 [0x00 (00): Class=Universal, ContentType=Primitive, Length=0]
 ber: 30020000
 der: 30020000
-cer: 308000000000
+cer: error parse: A [UNIVERSAL 0] node without contents can't be written inside an indefinite length: its octets are the end-of-contents octets (8.1.5).
 requireDer: error parse: Not valid DER: end-of-contents octets out of an indefinite-length encoding (8.1.5) (offset 2).
 requireCer: error parse: Not valid CER: constructed encodings must use the indefinite length form (9.1) (offset 0).
 noData: 2
@@ -6320,7 +6320,7 @@ none: 1
     @2 [UNIVERSAL 0] P 0 00/00 [0x00 (00): Class=Universal, ContentType=Primitive, Length=0]
 ber: 30020000
 der: 30020000
-cer: 308000000000
+cer: error parse: A [UNIVERSAL 0] node without contents can't be written inside an indefinite length: its octets are the end-of-contents octets (8.1.5).
 requireDer: error parse: Not valid DER: end-of-contents octets out of an indefinite-length encoding (8.1.5) (offset 2).
 requireCer: error parse: Not valid CER: constructed encodings must use the indefinite length form (9.1) (offset 0).
 noData: 2

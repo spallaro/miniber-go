@@ -66,7 +66,7 @@ func (e *encoder) write(node *Node, depth int) error {
 	if e.rules == CER || (e.rules == BER && node.indefinite) {
 		e.writeIdentifier(node, true)
 		e.out = append(e.out, 0x80)
-		if err := e.writeConstructedContents(node, depth); err != nil {
+		if err := e.writeConstructedContents(node, depth, true); err != nil {
 			return err
 		}
 		e.out = append(e.out, 0x00, 0x00)
@@ -76,7 +76,7 @@ func (e *encoder) write(node *Node, depth int) error {
 	// is put in front afterwards. No buffer per node: the cost of a level is one move of its
 	// contents, not a chain of copies.
 	start := len(e.out)
-	if err := e.writeConstructedContents(node, depth); err != nil {
+	if err := e.writeConstructedContents(node, depth, false); err != nil {
 		return err
 	}
 	var buffer [16]byte
@@ -94,13 +94,22 @@ func (e *encoder) write(node *Node, depth int) error {
 // nodes.
 func constructedContents(node *Node, rules EncodingRules, depth int) ([]byte, error) {
 	e := encoder{rules: rules, out: make([]byte, 0, 64)}
-	if err := e.writeConstructedContents(node, depth); err != nil {
+	if err := e.writeConstructedContents(node, depth, false); err != nil {
 		return nil, err
 	}
 	return e.out, nil
 }
 
-func (e *encoder) writeConstructedContents(node *Node, depth int) error {
+// refuseEndOfContents refuses a node written as 00 00 inside an indefinite length: it would be
+// read as the end of the contents (8.1.5).
+func (e *encoder) refuseEndOfContents(start int) error {
+	if len(e.out)-start >= 2 && e.out[start] == 0x00 && e.out[start+1] == 0x00 {
+		return parseErrorf("A [UNIVERSAL 0] node without contents can't be written inside an indefinite length: its octets are the end-of-contents octets (8.1.5).")
+	}
+	return nil
+}
+
+func (e *encoder) writeConstructedContents(node *Node, depth int, indefinite bool) error {
 	children, err := node.ReadNodes()
 	if err != nil {
 		return err
@@ -112,8 +121,14 @@ func (e *encoder) writeConstructedContents(node *Node, depth int) error {
 	universal, known := node.effectiveType()
 	if e.rules == BER || !known || universal != TypeSet {
 		for _, child := range children.items {
+			childStart := len(e.out)
 			if err := e.write(child, depth+1); err != nil {
 				return err
+			}
+			if indefinite {
+				if err := e.refuseEndOfContents(childStart); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -125,6 +140,11 @@ func (e *encoder) writeConstructedContents(node *Node, depth int) error {
 		childStart := len(e.out)
 		if err := e.write(child, depth+1); err != nil {
 			return err
+		}
+		if indefinite {
+			if err := e.refuseEndOfContents(childStart); err != nil {
+				return err
+			}
 		}
 		encodings = append(encodings, append([]byte(nil), e.out[childStart:]...))
 	}

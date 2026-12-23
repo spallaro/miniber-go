@@ -77,7 +77,11 @@ func ParseSchema(texts ...string) (schema *Schema, err error) {
 			case *SchemaError:
 				err = failure
 			case *unsupportedAssignment:
-				err = &SchemaError{Message: failure.message}
+				// Inside a parameterized type, read when it is used: there is no assignment to skip.
+				err = &SchemaError{
+					Message:    strings.Replace(failure.message, ": skipped.", " here.", 1),
+					ModuleName: failure.moduleName, Line: failure.line, Column: failure.column,
+				}
 			case *missingModuleValue:
 				err = &SchemaError{Message: "A value comes from a module that is not given."}
 			default:

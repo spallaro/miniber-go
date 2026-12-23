@@ -13107,3 +13107,10 @@ error: Expected an assignment, found "}". (module M, line 3, column 5)
 > text
 | M DEFINITIONS ::= BEGIN C ::= CLASS &a A } ::= INTEGER B ::= BOOLEAN END
 error: Expected an assignment, found "}". (module M, line 1, column 42)
+# A class where a type is expected, inside a parameterized type: an error with its position.
+> text
+| M DEFINITIONS ::= BEGIN T{X} ::= SEQUENCE { a CLASS { &id INTEGER } } U ::= T{INTEGER} END
+error: Information object classes are not supported here. (module M, line 1, column 47)
+> text
+| M DEFINITIONS ::= BEGIN T{X} ::= SEQUENCE { a X } U ::= T{CLASS { &id INTEGER }} END
+error: Information object classes are not supported here. (module M, line 1, column 59)

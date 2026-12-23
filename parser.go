@@ -12,6 +12,9 @@ import (
 // diagnostic.
 type unsupportedAssignment struct {
 	message string
+	// Where it is, for the one that stops the reading of a parameterized type.
+	moduleName   string
+	line, column int
 }
 
 // try runs a function and gives what it stopped with: a *SchemaError, an *unsupportedAssignment,
@@ -290,7 +293,7 @@ func (p *parser) parseAssignmentCore(start int, first *token) {
 				if failure, ok := try(func() { parsed = p.parseClass(first) }).(*SchemaError); ok {
 					// A form of class definition that is not understood: the module is still read.
 					p.syntaxHalf = 0
-					panic(&unsupportedAssignment{fmt.Sprintf(
+					panic(&unsupportedAssignment{message: fmt.Sprintf(
 						"Information object class %s is not supported (%s): skipped.", first.text, trimEnd(failure.Error(), '.'))})
 				}
 				if module.classes.has(first.text) || module.types.has(first.text) {
@@ -332,7 +335,7 @@ func (p *parser) parseAssignmentCore(start int, first *token) {
 			}
 			if parameters == nil || !p.accept("::=") {
 				p.pos = start
-				panic(&unsupportedAssignment{fmt.Sprintf("Parameterized assignment %s is not supported: skipped.", first.text)})
+				panic(&unsupportedAssignment{message: fmt.Sprintf("Parameterized assignment %s is not supported: skipped.", first.text)})
 			}
 			if p.peek(0).is("CLASS") {
 				// NAME { parameters } ::= CLASS { ... }: kept, and read for the objects and the
@@ -376,7 +379,7 @@ func (p *parser) parseAssignmentCore(start int, first *token) {
 		}
 		if p.peek(1).isTypeReference() && p.peek(after).is("::=") {
 			if !p.peek(after + 1).is("{") {
-				panic(&unsupportedAssignment{fmt.Sprintf("Information object (set) %s is not supported: skipped.", first.text)})
+				panic(&unsupportedAssignment{message: fmt.Sprintf("Information object (set) %s is not supported: skipped.", first.text)})
 			}
 			if module.types.has(first.text) || module.classes.has(first.text) || p.isPending(first.text) {
 				twice()
@@ -439,7 +442,7 @@ func (p *parser) parseAssignmentCore(start int, first *token) {
 				return
 			}
 			p.pos = start
-			panic(&unsupportedAssignment{fmt.Sprintf("Parameterized assignment %s is not supported: skipped.", first.text)})
+			panic(&unsupportedAssignment{message: fmt.Sprintf("Parameterized assignment %s is not supported: skipped.", first.text)})
 		}
 		p.next()
 		t := p.parseType()
@@ -1613,7 +1616,10 @@ func (p *parser) parseUntaggedType() *Type {
 		instance.writtenTagMode = ImplicitMode
 		return instance
 	case "CLASS":
-		panic(&unsupportedAssignment{"Information object classes are not supported: skipped."})
+		panic(&unsupportedAssignment{
+			message:    "Information object classes are not supported: skipped.",
+			moduleName: p.moduleName(), line: t.line, column: t.column,
+		})
 	}
 	if t.isValueReference() && p.peek(1).is("<") {
 		// Selection type: identifier < Type (X.680 30). The type of that alternative of the
