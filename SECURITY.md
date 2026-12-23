@@ -3,8 +3,7 @@
 ## Supported versions
 
 Security fixes go into the latest release only. Please update to the latest version of
-`github.com/spallaro/miniber-go/v4` before reporting an issue. MiniBer for Go has the version number
-of [MiniBer](https://github.com/spallaro/MiniBer) for .NET and for JavaScript and TypeScript.
+`github.com/spallaro/miniber-go/v4` before reporting an issue.
 
 ## Reporting a vulnerability
 
