@@ -7,6 +7,9 @@ import (
 	"unicode/utf8"
 )
 
+// presenceOf begins the reason of a constraint on a component that is there.
+const presenceOf = "the presence of "
+
 // A constraint of X.680 (clauses 49 to 51), parsed from the text kept in Type.Constraint, and
 // tested against decoded values.
 //
@@ -368,7 +371,7 @@ func (c withComponents) test(value any, _ bool, context *constraintContext) answ
 			return answerNo
 		}
 		if expected == presenceAbsent && field != nil {
-			context.reason = "the presence of " + component.name
+			context.reason = presenceOf + component.name
 			return answerNo
 		}
 		if field != nil && component.value != nil {
@@ -390,14 +393,14 @@ func (c withComponents) test(value any, _ bool, context *constraintContext) answ
 		extra := ""
 		if isChoice {
 			if element.hasChoice && !listed[element.choice] {
-				context.reason = "the presence of " + element.choice
+				context.reason = presenceOf + element.choice
 				return answerNo
 			}
 		} else {
 			for _, f := range element.fields {
 				if !f.isDefault && !listed[f.name] {
 					extra = f.name
-					context.reason = "the presence of " + extra
+					context.reason = presenceOf + extra
 					return answerNo
 				}
 			}

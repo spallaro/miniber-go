@@ -328,11 +328,12 @@ func (e *Element) dateDigits(universal UniversalType, digits int) (time.Time, bo
 		valid := false
 		switch digits {
 		case 6:
-			value, valid = buildTime(1, 1, 1, part(0, 2), part(2, 2), part(4, 2), 0, 0)
+			value, valid = buildTime(timeParts{year: 1, month: 1, day: 1, hour: part(0, 2), minute: part(2, 2), second: part(4, 2)})
 		case 8:
-			value, valid = buildTime(part(0, 4), part(4, 2), part(6, 2), 0, 0, 0, 0, 0)
+			value, valid = buildTime(timeParts{year: part(0, 4), month: part(4, 2), day: part(6, 2)})
 		default:
-			value, valid = buildTime(part(0, 4), part(4, 2), part(6, 2), part(8, 2), part(10, 2), part(12, 2), 0, 0)
+			value, valid = buildTime(timeParts{year: part(0, 4), month: part(4, 2), day: part(6, 2),
+				hour: part(8, 2), minute: part(10, 2), second: part(12, 2)})
 		}
 		if valid {
 			return value, true, nil

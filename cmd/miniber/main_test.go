@@ -329,3 +329,27 @@ func TestGeneratedCodeCompilesAndWorks(t *testing.T) {
 		}
 	}
 }
+
+// What can't be written is said with the name of the folder or of the file.
+func TestToolSaysWhatCantBeWritten(t *testing.T) {
+	folder := t.TempDir()
+	good := filepath.Join(folder, "good.asn")
+	if err := os.WriteFile(good, []byte("M DEFINITIONS ::= BEGIN A ::= INTEGER END"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The folder to write in can't be made: a file is where one of its folders should be.
+	inside := filepath.Join(good, "types")
+	code, said, errors := command("generate", good, "--out", inside)
+	if code != 1 || said != "" || !strings.HasPrefix(errors, inside+": ") {
+		t.Errorf("a folder inside a file: exit %d, said %q, errors %q", code, said, errors)
+	}
+	// A file can't be written: a folder has its name.
+	out := filepath.Join(folder, "out")
+	if err := os.MkdirAll(filepath.Join(out, "m_asn1.go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, said, errors = command("generate", good, "--out", out)
+	if code != 1 || said != "" || !strings.HasPrefix(errors, "m_asn1.go: ") {
+		t.Errorf("a folder with the name of a file: exit %d, said %q, errors %q", code, said, errors)
+	}
+}

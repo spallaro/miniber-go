@@ -198,13 +198,13 @@ func TestRealsAreWrittenAsTheOtherLibrariesWriteThem(t *testing.T) {
 		}
 		if back, err := schema.FromJSON(c.text, "R", 0); err != nil {
 			t.Error(err)
-		} else if real, _ := back.Real(); real != c.value {
-			t.Errorf("%s from JSON: got %g", c.text, real)
+		} else if number, _ := back.Real(); number != c.value {
+			t.Errorf("%s from JSON: got %g", c.text, number)
 		}
 		if back, err := schema.FromXML("<R>"+c.text+"</R>", "R", 0); err != nil {
 			t.Error(err)
-		} else if real, _ := back.Real(); real != c.value {
-			t.Errorf("%s from XML: got %g", c.text, real)
+		} else if number, _ := back.Real(); number != c.value {
+			t.Errorf("%s from XML: got %g", c.text, number)
 		}
 	}
 	if got := jsonOf(t, schema, elementOf(t, schema, "R", math.Copysign(0, -1)), false); got != `"-0"` {
@@ -218,14 +218,14 @@ func TestRealsAreWrittenAsTheOtherLibrariesWriteThem(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if real, _ := back.Real(); real != want {
-			t.Errorf("%s: got %g", text, real)
+		if number, _ := back.Real(); number != want {
+			t.Errorf("%s: got %g", text, number)
 		}
 	}
 	if back, err := schema.FromJSON(`"NaN"`, "R", 0); err != nil {
 		t.Fatal(err)
-	} else if real, _ := back.Real(); !math.IsNaN(real) {
-		t.Errorf("NaN: got %g", real)
+	} else if number, _ := back.Real(); !math.IsNaN(number) {
+		t.Errorf("NaN: got %g", number)
 	}
 }
 

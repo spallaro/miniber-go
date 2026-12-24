@@ -8,6 +8,14 @@ import (
 	"unicode"
 )
 
+// Parts of what is generated: the end of the name of a file, the beginning of the comment with
+// the ASN.1 text, and the Go type without fields.
+const (
+	generatedSuffix = "_asn1.go"
+	asn1Prefix      = "ASN.1: "
+	emptyStruct     = "struct{}"
+)
+
 // GenerateOptions say how GenerateGo writes the code.
 type GenerateOptions struct {
 	// Package is the name of the Go package of the files. Default: "asn1types".
@@ -127,7 +135,7 @@ func fileNameOf(module string) string {
 	if name.Len() == 0 {
 		return "module_asn1.go"
 	}
-	return name.String() + "_asn1.go"
+	return name.String() + generatedSuffix
 }
 
 func (g *generator) run(texts []string) *GeneratedCode {
@@ -186,7 +194,7 @@ func (g *generator) run(texts []string) *GeneratedCode {
 func uniqueFile(name string, used map[string]bool) string {
 	candidate := name
 	for i := 2; used[candidate]; i++ {
-		candidate = strings.TrimSuffix(name, "_asn1.go") + strconv.Itoa(i) + "_asn1.go"
+		candidate = strings.TrimSuffix(name, generatedSuffix) + strconv.Itoa(i) + generatedSuffix
 	}
 	used[candidate] = true
 	return candidate
@@ -264,14 +272,14 @@ func (g *generator) moduleFile(module *Module, valueNames map[*ValueAssignment]s
 		switch {
 		case value == nil:
 		case value.ObjectIdentifier != "":
-			constants.WriteString(docComment("ASN.1: "+assignment.String(), "\t"))
+			constants.WriteString(docComment(asn1Prefix+assignment.String(), "\t"))
 			fmt.Fprintf(&constants, "\t%s = %s\n", name, strconv.Quote(value.ObjectIdentifier))
 		case value.Number != nil && value.Number.IsInt64():
-			constants.WriteString(docComment("ASN.1: "+assignment.String(), "\t"))
+			constants.WriteString(docComment(asn1Prefix+assignment.String(), "\t"))
 			fmt.Fprintf(&constants, "\t%s = %s\n", name, value.Number.String())
 		case value.Number != nil:
 			g.usesBig = true
-			variables.WriteString(docComment("ASN.1: "+assignment.String(), ""))
+			variables.WriteString(docComment(asn1Prefix+assignment.String(), ""))
 			fmt.Fprintf(&variables, "var %s, _ = new(big.Int).SetString(%s, 10)\n\n", name, strconv.Quote(value.Number.String()))
 		}
 	}
@@ -466,7 +474,7 @@ func (g *generator) inline(s shape, context string, declared bool) string {
 		g.usesTime = true
 		return "time.Time"
 	case shapeNull:
-		return "struct{}"
+		return emptyStruct
 	case shapeList:
 		return "[]" + g.text(s.typ.ElementType, context+"Item", false)
 	case shapeEnum, shapeStruct, shapeChoice:
@@ -547,7 +555,7 @@ func (g *generator) structBody(s shape, entry *generated) string {
 		fmt.Fprintf(&body, "\t%s []*miniber.Node %s\n", unknownExtensionsKey, fieldTag("", tagExtensions))
 	}
 	if body.Len() == 0 {
-		return "struct{}"
+		return emptyStruct
 	}
 	return "struct {\n" + body.String() + "}"
 }
@@ -567,7 +575,7 @@ func (g *generator) choiceBody(s shape, entry *generated) string {
 		fmt.Fprintf(&body, "\t%s *miniber.Node %s\n", unknownAlternativeKey, fieldTag("", tagUnknown))
 	}
 	if body.Len() == 0 {
-		return "struct{}"
+		return emptyStruct
 	}
 	return "struct {\n" + body.String() + "}"
 }

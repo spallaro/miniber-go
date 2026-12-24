@@ -38,7 +38,7 @@ func (n *Node) ReadUTCTime() (time.Time, error) {
 	}
 	offset, _ := p.zone(true)
 	p.end()
-	return p.build(year, month, day, hour, minute, second, 0, offset)
+	return p.build(timeParts{year: year, month: month, day: day, hour: hour, minute: minute, second: second, offsetMinutes: offset})
 }
 
 // ReadGeneralizedTime reads a GeneralizedTime (X.680 46): YYYYMMDDhh[mm[ss]][.fraction],
@@ -68,7 +68,8 @@ func (n *Node) ReadGeneralizedTime() (time.Time, error) {
 	fraction := p.fraction(unit)
 	offset, _ := p.zone(false)
 	p.end()
-	return p.build(year, month, day, hour, minute, second, fraction, offset)
+	return p.build(timeParts{year: year, month: month, day: day, hour: hour, minute: minute, second: second,
+		fractionTicks: fraction, offsetMinutes: offset})
 }
 
 // timeParser reads the text of a time. Once something is not valid it reads nothing more, and
@@ -160,10 +161,10 @@ func (p *timeParser) end() {
 	}
 }
 
-func (p *timeParser) build(year, month, day, hour, minute, second int, fractionTicks int64, offsetMinutes int) (time.Time, error) {
+func (p *timeParser) build(parts timeParts) (time.Time, error) {
 	if !p.invalid {
 		// Hour 24 is not accepted (X.680 allows it only for the end of a day in some profiles).
-		if value, ok := buildTime(year, month, day, hour, minute, second, fractionTicks, offsetMinutes); ok {
+		if value, ok := buildTime(parts); ok {
 			return value, nil
 		}
 	}
@@ -183,9 +184,21 @@ func daysInMonth(year, month int) int {
 	return 31
 }
 
+// timeParts are a date and a time of day at an offset from UTC, plus a fraction of a second in
+// ticks.
+type timeParts struct {
+	year, month, day     int
+	hour, minute, second int
+	fractionTicks        int64
+	offsetMinutes        int
+}
+
 // buildTime gives the time of a date and a time of day at an offset from UTC, plus a fraction;
 // false if it is not a date, not a time of day, or not in the years 1 to 9999.
-func buildTime(year, month, day, hour, minute, second int, fractionTicks int64, offsetMinutes int) (time.Time, bool) {
+func buildTime(parts timeParts) (time.Time, bool) {
+	year, month, day := parts.year, parts.month, parts.day
+	hour, minute, second := parts.hour, parts.minute, parts.second
+	fractionTicks, offsetMinutes := parts.fractionTicks, parts.offsetMinutes
 	if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) ||
 		hour > 23 || minute > 59 || second > 59 || offsetMinutes < -840 || offsetMinutes > 840 {
 		return time.Time{}, false

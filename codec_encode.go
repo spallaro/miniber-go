@@ -503,8 +503,8 @@ func (b *valueBuilder) body(t, position *Type, value any, path string) *Node {
 			return NewReal(float64(given))
 		}
 		if number, ok := integerKey(value); ok {
-			real, _ := new(big.Float).SetInt(number).Float64()
-			return NewReal(real)
+			asFloat, _ := new(big.Float).SetInt(number).Float64()
+			return NewReal(asFloat)
 		}
 	}
 	// ANY, open types, REAL, EXTERNAL...: a node already built, or its encoding.

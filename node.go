@@ -298,10 +298,10 @@ func shortNumber(number *big.Int) string {
 // forMessage gives a text of the data for a message: its first characters, those that are not
 // printable replaced.
 func forMessage(text []byte) string {
-	const max = 40
+	const limit = 40
 	var ret strings.Builder
 	ret.WriteByte('"')
-	for i := 0; i < len(text) && i < max; i++ {
+	for i := 0; i < len(text) && i < limit; i++ {
 		if c := text[i]; c >= 0x20 && c <= 0x7e && c != '"' {
 			ret.WriteByte(c)
 		} else {
@@ -309,7 +309,7 @@ func forMessage(text []byte) string {
 		}
 	}
 	ret.WriteByte('"')
-	if len(text) > max {
+	if len(text) > limit {
 		fmt.Fprintf(&ret, "... (%d characters)", len(text))
 	}
 	return ret.String()

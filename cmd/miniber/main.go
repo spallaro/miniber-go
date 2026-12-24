@@ -15,6 +15,9 @@ import (
 	miniber "github.com/spallaro/miniber-go/v4"
 )
 
+// nameAndError is the form of a message about a file or a folder.
+const nameAndError = "%s: %v"
+
 const usage = `Usage: miniber generate <modules>... --out <folder> [--package <name>] [--import <path>] [--int64]
 
 Writes Go for the types of ASN.1 modules, in one package: a file for each module, and
@@ -94,7 +97,7 @@ func generate(args []string, out, warnings io.Writer) error {
 	if options.Package == "" {
 		absolute, err := filepath.Abs(folder)
 		if err != nil {
-			return refuse("%s: %v", folder, err)
+			return refuse(nameAndError, folder, err)
 		}
 		options.Package = packageName(filepath.Base(absolute))
 	}
@@ -114,7 +117,7 @@ func generate(args []string, out, warnings io.Writer) error {
 		}
 		entries, err := os.ReadDir(source)
 		if err != nil {
-			return refuse("%s: %v", source, err)
+			return refuse(nameAndError, source, err)
 		}
 		var names []string
 		for _, entry := range entries {
@@ -136,7 +139,7 @@ func generate(args []string, out, warnings io.Writer) error {
 	for i, file := range files {
 		text, err := os.ReadFile(file)
 		if err != nil {
-			return refuse("%s: %v", file, err)
+			return refuse(nameAndError, file, err)
 		}
 		texts[i] = string(text)
 	}
@@ -152,11 +155,11 @@ func generate(args []string, out, warnings io.Writer) error {
 		fmt.Fprintf(warnings, "warning: %s\n", warning)
 	}
 	if err := os.MkdirAll(folder, 0o755); err != nil {
-		return refuse("%s: %v", folder, err)
+		return refuse(nameAndError, folder, err)
 	}
 	for _, file := range code.Files {
 		if err := os.WriteFile(filepath.Join(folder, file.Name), []byte(file.Text), 0o644); err != nil {
-			return refuse("%s: %v", file.Name, err)
+			return refuse(nameAndError, file.Name, err)
 		}
 	}
 	fmt.Fprintf(out, "%d files written in %s.\n", len(code.Files), folder)

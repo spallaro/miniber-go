@@ -96,8 +96,8 @@ func (r *resolver) readArguments(definition *parameterizedType, use *Module, arg
 		}
 		kinds = append(kinds, kind)
 	}
-	given := parseArgumentsAt(use, argumentsStart, definition.parameters, kinds, classes, env,
-		func(name, qualifier string) *ObjectClass { return r.classIn(env, name, qualifier, use) }, &r.schema.diagnostics)
+	given := parserAt(use, argumentsStart, env, &r.schema.diagnostics).parseArguments(definition.parameters, kinds, classes,
+		func(name, qualifier string) *ObjectClass { return r.classIn(env, name, qualifier, use) })
 	for _, arg := range given {
 		if arg.objectSet != nil {
 			arg.objectSet = r.theSetItIs(arg.objectSet)

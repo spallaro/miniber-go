@@ -336,11 +336,11 @@ func fromElementInto(e *Element, target reflect.Value, path string) error {
 		target.SetUint(number.Uint64())
 		return nil
 	case reflect.Float32, reflect.Float64:
-		real, err := e.Real()
+		number, err := e.Real()
 		if err != nil {
 			return err
 		}
-		target.SetFloat(real)
+		target.SetFloat(number)
 		return nil
 	case reflect.String:
 		var text string

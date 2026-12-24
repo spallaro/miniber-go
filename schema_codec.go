@@ -2,6 +2,8 @@ package miniber
 
 import "strings"
 
+const schemaAndTypeNeeded = "The schema and the type must be given."
+
 // SchemaDecoder decodes values with the types of a schema, with settings of its own. A decoder
 // with the schema alone decodes as Schema.Decode does without options.
 type SchemaDecoder struct {
@@ -19,7 +21,7 @@ type SchemaDecoder struct {
 // Decode decodes the data, which must hold one value of the type.
 func (d SchemaDecoder) Decode(data []byte, t *Type) (*Element, error) {
 	if d.Schema == nil || t == nil {
-		return nil, valueErrorf("The schema and the type must be given.")
+		return nil, valueErrorf(schemaAndTypeNeeded)
 	}
 	// The schema reads the nodes it needs at once: reading them later would only move the errors.
 	maxDepth, maxNodes := Decoder{MaxDepth: d.MaxDepth, MaxNodes: d.MaxNodes}.limits()
@@ -47,7 +49,7 @@ func (d SchemaDecoder) DecodeNode(node *Node, t *Type) (*Element, error) {
 // decodeNode decodes a node; nodeCount is the number of nodes read to have it.
 func (d SchemaDecoder) decodeNode(node *Node, t *Type, nodeCount int) (element *Element, err error) {
 	if d.Schema == nil || t == nil {
-		return nil, valueErrorf("The schema and the type must be given.")
+		return nil, valueErrorf(schemaAndTypeNeeded)
 	}
 	if node == nil {
 		return nil, errNoNode
@@ -125,7 +127,7 @@ type SchemaEncoder struct {
 // A *Node, encoded bytes and a decoded *Element are accepted wherever a value is.
 func (e SchemaEncoder) ToNode(t *Type, value any) (*Node, error) {
 	if e.Schema == nil || t == nil {
-		return nil, valueErrorf("The schema and the type must be given.")
+		return nil, valueErrorf(schemaAndTypeNeeded)
 	}
 	name := t.Name
 	if name == "" {

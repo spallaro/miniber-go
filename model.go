@@ -5,6 +5,9 @@ import (
 	"strings"
 )
 
+// defaultWord is DEFAULT as it is written between a component or a field and its value.
+const defaultWord = " DEFAULT "
+
 // What ASN.1 modules are made of: modules, types, values, and the information object classes,
 // objects and object sets of X.681.
 
@@ -188,7 +191,7 @@ func (c *Component) String() string {
 		text += " OPTIONAL"
 	}
 	if c.DefaultValue != nil {
-		text += " DEFAULT " + c.DefaultValue.String()
+		text += defaultWord + c.DefaultValue.String()
 	}
 	return text
 }
@@ -851,9 +854,9 @@ func (f *ClassField) String() string {
 	}
 	switch {
 	case f.DefaultValue != nil:
-		text += " DEFAULT " + f.DefaultValue.String()
+		text += defaultWord + f.DefaultValue.String()
 	case f.DefaultType != nil:
-		text += " DEFAULT " + f.DefaultType.String()
+		text += defaultWord + f.DefaultType.String()
 	case f.HasDefault:
 		text += " DEFAULT ..."
 	}

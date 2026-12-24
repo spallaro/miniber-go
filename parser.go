@@ -8,6 +8,14 @@ import (
 	"unicode/utf16"
 )
 
+// Parts of the messages of the parser, and the name of the first component of INSTANCE OF.
+const (
+	definedTwice   = " is defined twice."
+	aFieldName     = "a field name"
+	aComponentName = "a component name"
+	typeIDName     = "type-id"
+)
+
 // unsupportedAssignment is an assignment that can't be read as a whole: it is passed over, with a
 // diagnostic.
 type unsupportedAssignment struct {
@@ -285,7 +293,7 @@ func (p *parser) parseAssignmentCore(start int, first *token) {
 	module := p.module
 	tokens := p.tokens
 	twice := func() {
-		panic(p.err(first.text+" is defined twice.", first))
+		panic(p.err(first.text+definedTwice, first))
 	}
 	if first.isTypeReference() {
 		if p.peek(1).is("::=") {
@@ -506,7 +514,7 @@ func (p *parser) tryParameterizedValue(name *token, parameters []*parameter) boo
 		return false
 	}
 	if module.parameterizedValues.has(name.text) || module.values.has(name.text) {
-		panic(p.err(name.text+" is defined twice.", name))
+		panic(p.err(name.text+definedTwice, name))
 	}
 	module.parameterizedValues.set(name.text, &parameterizedType{name: name.text, module: module,
 		parameters: parameters, bodyStart: typeStart, line: name.line, column: name.column})
@@ -562,7 +570,7 @@ func (p *parser) tryParameterizedObjects(name *token, parameters []*parameter, i
 	}
 	if module.parameterizedObjects.has(name.text) || module.types.has(name.text) ||
 		module.values.has(name.text) || module.classes.has(name.text) {
-		panic(p.err(name.text+" is defined twice.", name))
+		panic(p.err(name.text+definedTwice, name))
 	}
 	governor := p.peek(after - 1).text
 	governorModule := ""
@@ -650,7 +658,7 @@ func (p *parser) parseFieldPath() string {
 		} else {
 			path = "&"
 		}
-		path += p.expectIdentifier("a field name").text
+		path += p.expectIdentifier(aFieldName).text
 		if !p.accept(".") {
 			return path
 		}
@@ -661,7 +669,7 @@ func (p *parser) parseFieldPath() string {
 // an object) or a type or a set (upper case); what follows says of what.
 func (p *parser) parseClassField() *ClassField {
 	p.expect("&")
-	name := p.expectIdentifier("a field name")
+	name := p.expectIdentifier(aFieldName)
 	upper := isUpperUnit(firstUnit(name.text))
 	field := &ClassField{Name: name.text, Kind: FieldFixedTypeValue, Line: name.line, Column: name.column}
 	if upper {
@@ -766,7 +774,7 @@ func (p *parser) parseSyntaxItems(closing string) []*SyntaxItem {
 		}
 		switch symbol {
 		case "&":
-			items = append(items, &SyntaxItem{Field: p.expectIdentifier("a field name").text})
+			items = append(items, &SyntaxItem{Field: p.expectIdentifier(aFieldName).text})
 		case ",":
 			items = append(items, &SyntaxItem{Literal: ","})
 		case "[":
@@ -801,7 +809,7 @@ func (p *parser) parseObjectDefinition(name string, class *ObjectClass) *Object 
 		if !p.peek(0).is("}") {
 			for {
 				p.expect("&")
-				fieldName := p.expectIdentifier("a field name")
+				fieldName := p.expectIdentifier(aFieldName)
 				field := class.Field(fieldName.text)
 				if field == nil {
 					panic(p.err(fmt.Sprintf("Class %s has no field &%s.", class.Name, fieldName.text), fieldName))
@@ -1028,7 +1036,7 @@ func (p *parser) parseSetElement(class *ObjectClass) *objectSetElement {
 		if p.peek(0).is(".") && p.peek(1).is("&") {
 			// object.&field: what the object gives for a field that holds objects.
 			p.pos += 2
-			element.field = p.expectIdentifier("a field name").text
+			element.field = p.expectIdentifier(aFieldName).text
 			if p.peek(0).is(".") {
 				panic(p.err(fmt.Sprintf("A field of a field (%s.&%s.&...) in an object set is not supported.",
 					element.reference, element.field), t))
@@ -1116,13 +1124,6 @@ func (p *parser) parseParameters() []*parameter {
 	return nil
 }
 
-// parseArgumentsAt reads "{" what is given for each parameter "}", where a parameterized type is
-// used.
-func parseArgumentsAt(module *Module, start int, parameters []*parameter, kinds []parameterKind, classes []*ObjectClass,
-	env *environment, classOf func(name, module string) *ObjectClass, diagnostics *[]Diagnostic) []*argument {
-	return parserAt(module, start, env, diagnostics).parseArguments(parameters, kinds, classes, classOf)
-}
-
 func parseTypeAt(module *Module, start int, env *environment, diagnostics *[]Diagnostic) *Type {
 	return parserAt(module, start, env, diagnostics).parseType()
 }
@@ -1138,6 +1139,8 @@ func (p *parser) tokensText(from, to int) string {
 	return strings.Join(parts, " ")
 }
 
+// parseArguments reads "{" what is given for each parameter "}", where a parameterized type is
+// used.
 func (p *parser) parseArguments(parameters []*parameter, kinds []parameterKind, classes []*ObjectClass,
 	classOf func(name, module string) *ObjectClass) []*argument {
 	open := p.expect("{")
@@ -1414,9 +1417,9 @@ func (p *parser) noteConstraint(t *Type) {
 					for p.peek(0).kind == tokenSymbol && onlyDots(p.peek(0).text) {
 						levels += len(p.next().text)
 					}
-					path := []string{p.expectIdentifier("a component name").text}
+					path := []string{p.expectIdentifier(aComponentName).text}
 					for p.accept(".") {
-						path = append(path, p.expectIdentifier("a component name").text)
+						path = append(path, p.expectIdentifier(aComponentName).text)
 					}
 					components = append(components, &atReference{levels, path})
 					if !p.accept(",") {
@@ -1580,7 +1583,7 @@ func (p *parser) parseUntaggedType() *Type {
 		result := p.newType(KindAny, t, NoUniversalType)
 		if p.accept("DEFINED") {
 			p.expect("BY")
-			result.DefinedBy = p.expectIdentifier("a component name").text
+			result.DefinedBy = p.expectIdentifier(aComponentName).text
 		}
 		return result
 	case "INSTANCE":
@@ -1616,12 +1619,12 @@ func (p *parser) parseUntaggedType() *Type {
 		if p.peek(0).is("(") && p.peek(1).is("{") {
 			id.tableStart = p.pos + 1
 			value.tableStart = p.pos + 1
-			value.DefinedBy = "type-id"
-			value.atComponents = []*atReference{{1, []string{"type-id"}}}
+			value.DefinedBy = typeIDName
+			value.atComponents = []*atReference{{1, []string{typeIDName}}}
 		}
 		instance := p.newType(KindSequence, t, TypeSequence)
 		*instance.parsedComponents = append(*instance.parsedComponents,
-			newComponent("type-id", id, false, nil, false, t.line, t.column),
+			newComponent(typeIDName, id, false, nil, false, t.line, t.column),
 			newComponent("value", value, false, nil, false, t.line, t.column))
 		external := UniversalTag(TypeExternal)
 		instance.Tag = &external
@@ -1658,7 +1661,7 @@ func (p *parser) parseUntaggedType() *Type {
 			} else {
 				path = "&"
 			}
-			path += p.expectIdentifier("a field name").text
+			path += p.expectIdentifier(aFieldName).text
 		}
 		return path
 	}

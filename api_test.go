@@ -277,6 +277,9 @@ func TestErrorsOfBuildingAreKept(t *testing.T) {
 		"unused bits without octets":           NewBits(nil, 3),
 		"a UTCTime of another century":         NewUTCTime(time.Date(2050, 1, 1, 0, 0, 0, 0, time.UTC)),
 		"a negative tag number":                NewNode(ContextTag(-1), nil),
+		"a tag number too large":               NewNode(ContextTag(NoNodeLimit+1), nil),
+		"a constructed node, negative number":  NewConstructed(ContextTag(-1), NewNull()),
+		"a constructed node, number too large": NewConstructed(ContextTag(NoNodeLimit+1), NewNull()),
 		"a nil INTEGER":                        NewInteger(nil),
 		"a nil inner node":                     NewSequence(NewNull(), nil),
 	} {
@@ -488,4 +491,29 @@ func TestLazyErrorsAreGivenToManyGoroutines(t *testing.T) {
 		}()
 	}
 	wait.Wait()
+}
+
+func TestTagNumbersThatAreRefused(t *testing.T) {
+	const negative, tooLarge = "Tag number can't be negative.", "Tag number too large."
+	for _, c := range []struct {
+		name string
+		node *Node
+		want string
+	}{
+		{"NewNode, negative", NewNode(ContextTag(-1), nil), negative},
+		{"NewNode, too large", NewNode(ContextTag(NoNodeLimit+1), nil), tooLarge},
+		{"NewConstructed, negative", NewConstructed(ApplicationTag(-1), NewNull()), negative},
+		{"NewConstructed, too large", NewConstructed(ApplicationTag(NoNodeLimit+1), NewNull()), tooLarge},
+		{"Implicit, negative", NewInt(1).Implicit(ContextTag(-1)), negative},
+		{"Implicit, too large", NewInt(1).Implicit(ContextTag(NoNodeLimit + 1)), tooLarge},
+	} {
+		var value *ValueError
+		if err := c.node.Err(); !errors.As(err, &value) || err.Error() != c.want {
+			t.Errorf("%s: got %v, want %q", c.name, err, c.want)
+		}
+	}
+	// The largest number is accepted.
+	if node := NewInt(1).Implicit(ContextTag(NoNodeLimit)); node.Err() != nil || node.Tag().Number != NoNodeLimit {
+		t.Errorf("the largest number: %v", node.Err())
+	}
 }

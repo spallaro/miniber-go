@@ -262,7 +262,7 @@ func TestTheOtherTypes(t *testing.T) {
 	if level, _ := misc.Field("level").Int64(); level != 1 || misc.Field("level").NamedValue() != "high" {
 		t.Fatal("level")
 	}
-	if real, _ := misc.Field("real").Real(); real != 1.5 {
+	if number, _ := misc.Field("real").Real(); number != 1.5 {
 		t.Fatal("real")
 	}
 	if oid, _ := misc.Field("oid").ObjectIdentifier(); oid != "1.2.840" {
@@ -756,4 +756,136 @@ func FuzzSchemaDecode(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestRealIsEncodedFromIntegers(t *testing.T) {
+	demo := mustSchema(t, demoModule)
+	// A whole number of any Go type is the REAL of the same value.
+	for _, three := range []any{3.0, float32(3), 3, int64(3), big.NewInt(3)} {
+		encodes(t, demo, "Misc", map[string]any{"level": 0, "real": three}, "30 08 0A 01 00 09 03 80 00 03")
+	}
+	large := new(big.Int).Lsh(big.NewInt(1), 70)
+	encodes(t, demo, "Misc", map[string]any{"level": 0, "real": large}, "30 08 0A 01 00 09 03 80 46 01")
+	if number, err := decodes(t, demo, "Misc", "30 08 0A 01 00 09 03 80 46 01", 0).Field("real").Real(); err != nil || number != math.Ldexp(1, 70) {
+		t.Fatalf("got %g, %v", number, err)
+	}
+}
+
+func TestComponentsThatAreNotListedMustBeAbsent(t *testing.T) {
+	schema := mustSchema(t, `C DEFINITIONS ::= BEGIN
+ P ::= SEQUENCE { a INTEGER, b BOOLEAN OPTIONAL }
+ OnlyA ::= P (WITH COMPONENTS { a })
+ Pick ::= CHOICE { i INTEGER, s IA5String }
+ NotI ::= Pick (WITH COMPONENTS { i ABSENT })
+END`)
+	for _, c := range []struct{ typeName, data, want string }{
+		{"OnlyA", "30 03 02 01 02", "ok"},
+		{"OnlyA", "30 06 02 01 02 01 01 FF", "OnlyA: the presence of b is not allowed by the constraint (WITH COMPONENTS { a }) (offset 0)."},
+		{"NotI", "16 01 61", "NotI: the presence of s is not allowed by the constraint (WITH COMPONENTS { i ABSENT }) (offset 0)."},
+	} {
+		got := "ok"
+		if _, err := schema.Decode(octets(t, c.data), c.typeName, CheckConstraints); err != nil {
+			got = err.Error()
+		}
+		if got != c.want {
+			t.Errorf("%s %s:\n got: %s\nwant: %s", c.typeName, c.data, got, c.want)
+		}
+	}
+}
+
+func TestNamesDefinedTwice(t *testing.T) {
+	const class = "C ::= CLASS { &a INTEGER } "
+	for _, c := range []struct{ body, want string }{
+		{"A ::= INTEGER A ::= BOOLEAN", "Type A is defined twice."},
+		{"a INTEGER ::= 1 a INTEGER ::= 2", "Value a is defined twice."},
+		{class + "C ::= CLASS { &b BOOLEAN }", "C is defined twice."},
+		{"v{INTEGER:x} INTEGER ::= x v{INTEGER:y} INTEGER ::= y", "v is defined twice."},
+		{"v INTEGER ::= 1 v{INTEGER:y} INTEGER ::= y", "v is defined twice."},
+		{class + "o{INTEGER:x} C ::= { &a x } o{INTEGER:y} C ::= { &a y }", "o is defined twice."},
+		{class + "Set{INTEGER:x} C ::= { { &a x } } Set{INTEGER:y} C ::= { { &a y } }", "Set is defined twice."},
+	} {
+		_, err := ParseSchema(hostileModule(c.body))
+		var failure *SchemaError
+		if !errors.As(err, &failure) || !strings.HasPrefix(err.Error(), c.want+" (module M, line 1, column ") {
+			t.Errorf("%s: got %v, want %q", c.body, err, c.want)
+		}
+	}
+}
+
+const objectsModule = `O DEFINITIONS ::= BEGIN
+ F ::= CLASS { &Type DEFAULT INTEGER, &v INTEGER DEFAULT 5, &id OBJECT IDENTIFIER UNIQUE OPTIONAL }
+ o F ::= { &Type BOOLEAN, &v 7 }
+ G ::= CLASS { &o F }
+ H ::= CLASS { &Type, &value &Type OPTIONAL, &o F, &inner &o.&Type OPTIONAL }
+ V ::= G.&o.&Type
+ t TYPE-IDENTIFIER ::= { BOOLEAN IDENTIFIED BY { 1 2 3 } }
+ Ids TYPE-IDENTIFIER ::= { t }
+ I ::= INSTANCE OF TYPE-IDENTIFIER ({Ids})
+END`
+
+func TestClassesAndTheirFields(t *testing.T) {
+	schema := mustSchema(t, objectsModule)
+	// A class is written back with the DEFAULT of its fields, a type or a value.
+	classes := schema.Modules()[0].Classes()
+	if got := classes[0].String(); got != "CLASS { &Type DEFAULT INTEGER, &v INTEGER DEFAULT 5, &id OBJECT IDENTIFIER UNIQUE OPTIONAL }" {
+		t.Errorf("F: %s", got)
+	}
+	if got := classes[0].Field("Type").String(); got != "&Type DEFAULT INTEGER" {
+		t.Errorf("&Type: %s", got)
+	}
+	// A field whose type is the one another field holds: the path to that field is kept.
+	for name, want := range map[string]string{"value": "&Type", "inner": "&o.&Type"} {
+		if field := classes[2].Field(name); field == nil || field.Kind != FieldVariableTypeValue || field.TypeField != want {
+			t.Errorf("&%s: %+v, want the type of %s", name, field, want)
+		}
+	}
+	// A field of an object that is a field of a class.
+	if _, err := schema.Type("V"); err != nil {
+		t.Error(err)
+	}
+}
+
+// An object that can't be read is passed over, with a diagnostic.
+func TestObjectsThatCantBeReadArePassedOver(t *testing.T) {
+	for body, want := range map[string]string{
+		"F ::= CLASS { &a INTEGER } o F ::= { & 1 }":  `Expected a field name, found "1".`,
+		"F ::= CLASS { &a INTEGER } o F ::= { &b 1 }": "Class F has no field &b.",
+	} {
+		passed := mustSchema(t, hostileModule(body))
+		if diagnostics := passed.Diagnostics(); len(diagnostics) != 1 || !strings.Contains(diagnostics[0].Message, want) {
+			t.Errorf("%s: got %v, want %q", body, diagnostics, want)
+		}
+	}
+}
+
+// INSTANCE OF is a SEQUENCE of type-id and value, the value of the type that type-id gives.
+func TestInstanceOfWithATable(t *testing.T) {
+	schema := mustSchema(t, objectsModule)
+	instance := mustType(t, schema, "I")
+	if len(instance.Components) != 2 || instance.Components[0].Name != "type-id" || instance.Components[1].Type.DefinedBy != "type-id" {
+		t.Fatalf("I: %v", instance)
+	}
+	element := decodes(t, schema, "I", "28 09 06 02 2A 03 A0 03 01 01 FF", 0)
+	if id, err := element.Field("type-id").ObjectIdentifier(); err != nil || id != "1.2.3" {
+		t.Errorf("type-id: %q, %v", id, err)
+	}
+	if value, err := element.Field("value").DefinedValue().Boolean(); err != nil || !value {
+		t.Errorf("value: %v, %v", value, err)
+	}
+}
+
+func TestSchemaDecoderNeedsTheSchemaAndTheType(t *testing.T) {
+	demo := mustSchema(t, demoModule)
+	level := mustType(t, demo, "Level")
+	for name, decode := range map[string]func() (*Element, error){
+		"DecodeNode without a schema": func() (*Element, error) { return SchemaDecoder{}.DecodeNode(NewInt(1), level) },
+		"DecodeNode without a type":   func() (*Element, error) { return SchemaDecoder{Schema: demo}.DecodeNode(NewInt(1), nil) },
+		"Decode without a type":       func() (*Element, error) { return SchemaDecoder{Schema: demo}.Decode([]byte{2, 1, 1}, nil) },
+	} {
+		element, err := decode()
+		var value *ValueError
+		if element != nil || !errors.As(err, &value) || err.Error() != "The schema and the type must be given." {
+			t.Errorf("%s: got %v, %v", name, element, err)
+		}
+	}
 }

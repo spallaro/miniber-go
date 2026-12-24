@@ -10,6 +10,8 @@ import (
 	"unicode/utf16"
 )
 
+const invalidNumber = "invalid number"
+
 // JSON for the JSON Encoding Rules (X.697): a reader and a writer of their own, as in the other
 // MiniBer libraries, so that numbers of any size and the positions of the errors are the same.
 // Positions count UTF-16 units, as theirs do.
@@ -274,7 +276,7 @@ func (r *jsonReader) readNumber() string {
 		r.pos++
 	}
 	if r.pos == digits || (r.json[digits] == '0' && r.pos-digits > 1) {
-		panic(jsonError("invalid number", start))
+		panic(jsonError(invalidNumber, start))
 	}
 	if r.at('.') {
 		r.pos++
@@ -283,7 +285,7 @@ func (r *jsonReader) readNumber() string {
 			r.pos++
 		}
 		if r.pos == fraction {
-			panic(jsonError("invalid number", start))
+			panic(jsonError(invalidNumber, start))
 		}
 	}
 	if r.at('e') || r.at('E') {
@@ -296,7 +298,7 @@ func (r *jsonReader) readNumber() string {
 			r.pos++
 		}
 		if r.pos == exponent {
-			panic(jsonError("invalid number", start))
+			panic(jsonError(invalidNumber, start))
 		}
 	}
 	return stringOfUnits(r.json[start:r.pos])
@@ -599,18 +601,18 @@ func writeJSON(w *jsonWriter, e *Element) {
 		w.raw("null")
 		return
 	case KindReal:
-		real := read(e.Real())
+		number := read(e.Real())
 		switch {
-		case math.IsNaN(real):
+		case math.IsNaN(number):
 			w.string("NaN")
-		case math.IsInf(real, 1):
+		case math.IsInf(number, 1):
 			w.string("INF")
-		case math.IsInf(real, -1):
+		case math.IsInf(number, -1):
 			w.string("-INF")
-		case real == 0 && math.Signbit(real):
+		case number == 0 && math.Signbit(number):
 			w.string("-0")
 		default:
-			w.raw(realText(real))
+			w.raw(realText(number))
 		}
 		return
 	case KindBitString:

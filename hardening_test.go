@@ -712,3 +712,27 @@ func TestXMLDeclaration(t *testing.T) {
 		}
 	}
 }
+
+// A type without components, or with none that has a name, is a Go type without fields.
+func TestGeneratedGoForTypesWithoutFields(t *testing.T) {
+	code, err := GenerateGo([]string{hostileModule("E ::= SEQUENCE {} S ::= SET {} C ::= CHOICE { BOOLEAN } " +
+		"W ::= SEQUENCE { e SEQUENCE {}, c CHOICE { INTEGER } }")}, GenerateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := code.Files[1].Text
+	for _, want := range []string{
+		"type E struct{}\n", "type S struct{}\n", "type C struct{}\n", "type WE struct{}\n", "type WC struct{}\n",
+		"type W struct {\n\tE WE `miniber:\"e\"`\n\tC WC `miniber:\"c\"`\n}\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("%q is not in:\n%s", want, text)
+		}
+	}
+	warnings := strings.Join(code.Warnings, "\n")
+	for _, want := range []string{"M.C: an alternative without a name is not generated.", "M.WC: an alternative without a name is not generated."} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("%q is not in the warnings: %s", want, warnings)
+		}
+	}
+}

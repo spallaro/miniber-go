@@ -713,7 +713,7 @@ func strictFails(t *testing.T, hex string, options DecodeOptions, message string
 }
 
 func TestDecimalRealInDERAndCER(t *testing.T) {
-	real := func(text string) *Node { return NewNode(UniversalTag(TypeReal), append([]byte{0x03}, text...)) }
+	realNode := func(text string) *Node { return NewNode(UniversalTag(TypeReal), append([]byte{0x03}, text...)) }
 	strictly := func(node *Node, options DecodeOptions) error {
 		data, err := Encode(BER, node)
 		if err != nil {
@@ -724,7 +724,7 @@ func TestDecimalRealInDERAndCER(t *testing.T) {
 	}
 	// The one form: mantissa, ".E", exponent, with nothing that can be left out.
 	for text, value := range map[string]float64{"1.E+0": 1, "-1.E+0": -1, "15.E-1": 1.5, "1.E1": 10, "25.E-2": 0.25, "-123.E10": -123e10} {
-		node := real(text)
+		node := realNode(text)
 		if read, err := node.ReadReal(); err != nil || read != value {
 			t.Errorf("%s: got %v, %v", text, read, err)
 		}
@@ -740,7 +740,7 @@ func TestDecimalRealInDERAndCER(t *testing.T) {
 		"1,E+0", "1.E", ".E+0", "-.E+0", "1.E+", "1.E--1", "NaN", "0x1.E+0",
 	} {
 		for _, options := range []DecodeOptions{RequireDER, RequireCER} {
-			if err := strictly(real(text), options); !isParseError(err) || !strings.Contains(err.Error(), message) {
+			if err := strictly(realNode(text), options); !isParseError(err) || !strings.Contains(err.Error(), message) {
 				t.Errorf("%q: got %v", text, err)
 			}
 		}
@@ -757,7 +757,7 @@ func TestDecimalRealInDERAndCER(t *testing.T) {
 	for text, value := range map[string]float64{
 		"1": 1, "+1": 1, "-1": -1, "  12": 12, "1.5": 1.5, "1,5": 1.5, ".5": 0.5, "5.": 5, "1E3": 1000, "1e-3": 0.001, "+1.5E+2": 150, "007": 7,
 	} {
-		if read, err := real(text).ReadReal(); err != nil || read != value {
+		if read, err := realNode(text).ReadReal(); err != nil || read != value {
 			t.Errorf("%q: got %v, %v", text, read, err)
 		}
 	}
@@ -765,7 +765,7 @@ func TestDecimalRealInDERAndCER(t *testing.T) {
 		"", " ", "1 ", "\t1", "1\n", "NaN", "Infinity", "-Infinity", "0x10", "1_0", "1,000.5", "1.5.2", "E5", "1E", "1E+", ".", "+", "1 2",
 		"\u00a01", strings.Repeat("1", 401),
 	} {
-		_, err := real(text).ReadReal()
+		_, err := realNode(text).ReadReal()
 		parseFails(t, err, "Invalid decimal REAL value (offset 0).")
 	}
 }

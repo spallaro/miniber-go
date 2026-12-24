@@ -9,6 +9,12 @@ import (
 	"unicode/utf8"
 )
 
+// Messages of the tag numbers that are refused.
+const (
+	tagNumberNegative = "Tag number can't be negative."
+	tagNumberTooLarge = "Tag number too large."
+)
+
 // ---------------------------------------------------------------
 // The functions that build nodes: nodes with canonical (DER) contents, ready for the encoder.
 //
@@ -28,10 +34,10 @@ func invalidNode(err error) *Node {
 // NewNode builds a primitive node with the given tag and contents. The contents are copied.
 func NewNode(tag Tag, contents []byte) *Node {
 	if tag.Number < 0 {
-		return invalidNode(valueErrorf("Tag number can't be negative."))
+		return invalidNode(valueErrorf(tagNumberNegative))
 	}
 	if tag.Number > NoNodeLimit {
-		return invalidNode(valueErrorf("Tag number too large."))
+		return invalidNode(valueErrorf(tagNumberTooLarge))
 	}
 	// A copy: the node must not change when the caller's slice does.
 	copied := append([]byte{}, contents...)
@@ -55,10 +61,10 @@ func NewConstructed(tag Tag, nodes ...*Node) *Node {
 
 func newConstructed(tag Tag, nodes []*Node, setOf bool) *Node {
 	if tag.Number < 0 {
-		return invalidNode(valueErrorf("Tag number can't be negative."))
+		return invalidNode(valueErrorf(tagNumberNegative))
 	}
 	if tag.Number > NoNodeLimit {
-		return invalidNode(valueErrorf("Tag number too large."))
+		return invalidNode(valueErrorf(tagNumberTooLarge))
 	}
 	for _, child := range nodes {
 		if child == nil {
@@ -112,10 +118,10 @@ func (n *Node) Implicit(tag Tag) *Node {
 		return invalidNode(err)
 	}
 	if tag.Number < 0 {
-		return invalidNode(valueErrorf("Tag number can't be negative."))
+		return invalidNode(valueErrorf(tagNumberNegative))
 	}
 	if tag.Number > NoNodeLimit {
-		return invalidNode(valueErrorf("Tag number too large."))
+		return invalidNode(valueErrorf(tagNumberTooLarge))
 	}
 	inner, err := n.ReadNodes()
 	if err != nil {

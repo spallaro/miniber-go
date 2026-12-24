@@ -657,16 +657,16 @@ func writeXMLValue(e *Element, indented bool, level int) (string, bool) {
 	switch kind {
 	case KindSequence, KindSet:
 		var out strings.Builder
-		any := false
+		written := false
 		for _, field := range e.fields {
 			if field.isDefault {
 				continue
 			}
 			out.WriteString(xmlIndent(indented, level))
 			out.WriteString(writeXMLElement(xmlNameOfNamed(field.name, field.typ), field, indented, level))
-			any = true
+			written = true
 		}
-		return out.String(), any
+		return out.String(), written
 	case KindSequenceOf, KindSetOf:
 		list := e.definition
 		own, itemName := false, ""
@@ -706,18 +706,18 @@ func writeXMLValue(e *Element, indented bool, level int) (string, bool) {
 	case KindNull:
 		return "", false
 	case KindReal:
-		real := read(e.Real())
+		number := read(e.Real())
 		switch {
-		case math.IsNaN(real):
+		case math.IsNaN(number):
 			return "<NOT-A-NUMBER/>", false
-		case math.IsInf(real, 1):
+		case math.IsInf(number, 1):
 			return "<PLUS-INFINITY/>", false
-		case math.IsInf(real, -1):
+		case math.IsInf(number, -1):
 			return "<MINUS-INFINITY/>", false
-		case real == 0 && math.Signbit(real):
+		case number == 0 && math.Signbit(number):
 			return "-0", false
 		}
-		return realText(real), false
+		return realText(number), false
 	case KindBitString:
 		return read(e.Bits()).String(), false
 	case KindObjectIdentifier, KindRelativeOID:
@@ -968,8 +968,8 @@ func (x *xmlToValues) read(element *xmlElement, position *Type, path string, dep
 		}
 		return nil
 	case KindReal:
-		real := nameOrText(element, path)
-		switch real {
+		text := nameOrText(element, path)
+		switch text {
 		case "PLUS-INFINITY", "INF":
 			return math.Inf(1)
 		case "MINUS-INFINITY", "-INF":
@@ -979,8 +979,8 @@ func (x *xmlToValues) read(element *xmlElement, position *Type, path string, dep
 		case "-0":
 			return math.Copysign(0, -1)
 		}
-		if len(utf16.Encode([]rune(real))) <= 400 {
-			if number, ok := xmlNumber(real); ok {
+		if len(utf16.Encode([]rune(text))) <= 400 {
+			if number, ok := xmlNumber(text); ok {
 				return number
 			}
 		}
