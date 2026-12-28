@@ -139,6 +139,21 @@ func fileNameOf(module string) string {
 }
 
 func (g *generator) run(texts []string) *GeneratedCode {
+	g.addDiagnostics()
+	modules := g.schema.Modules()
+	g.nameTypes(modules)
+	valueNames := g.nameValues(modules)
+	code := &GeneratedCode{Files: []GeneratedFile{{Name: "schema_asn1.go", Text: g.holder(texts)}}}
+	names := map[string]bool{"schema_asn1.go": true}
+	for _, module := range modules {
+		code.Files = append(code.Files, GeneratedFile{Name: uniqueFile(fileNameOf(module.Name), names), Text: g.moduleFile(module, valueNames)})
+	}
+	code.Warnings = g.warnings
+	return code
+}
+
+// addDiagnostics adds the diagnostics of the schema to the warnings.
+func (g *generator) addDiagnostics() {
 	for _, d := range g.schema.Diagnostics() {
 		module := d.ModuleName
 		if module == "" {
@@ -146,7 +161,10 @@ func (g *generator) run(texts []string) *GeneratedCode {
 		}
 		g.warnings = append(g.warnings, fmt.Sprintf("%s(%d,%d): %s", module, d.Line, d.Column, d.Message))
 	}
-	modules := g.schema.Modules()
+}
+
+// nameTypes gives a Go name to each type of the modules.
+func (g *generator) nameTypes(modules []*Module) {
 	seen := map[string]int{}
 	for _, module := range modules {
 		for _, key := range module.types.keys {
@@ -155,23 +173,32 @@ func (g *generator) run(texts []string) *GeneratedCode {
 	}
 	for _, module := range modules {
 		for _, key := range module.types.keys {
-			t := module.types.at(key)
-			name := goName(key)
-			if seen[name] > 1 {
-				// The same name in several modules: each with the name of its module.
-				name = goName(module.Name) + name
-			}
-			entry := &generated{name: g.take(name)}
-			g.entries[t] = entry
-			// A type that is a parameterized type with its parameters (Certificate ::=
-			// SIGNED{TBSCertificate}) gives its name to that use.
-			if t.Kind == KindReference && t.Target != nil && t.Target.Name != "" && t.Target.Kind != KindReference {
-				if _, taken := g.entries[t.Target]; !taken {
-					g.entries[t.Target] = entry
-				}
-			}
+			g.nameType(module, key, seen[goName(key)] > 1)
 		}
 	}
+}
+
+// nameType gives a Go name to a type of a module; shared says its name is in several modules.
+func (g *generator) nameType(module *Module, key string, shared bool) {
+	t := module.types.at(key)
+	name := goName(key)
+	if shared {
+		// The same name in several modules: each with the name of its module.
+		name = goName(module.Name) + name
+	}
+	entry := &generated{name: g.take(name)}
+	g.entries[t] = entry
+	// A type that is a parameterized type with its parameters (Certificate ::=
+	// SIGNED{TBSCertificate}) gives its name to that use.
+	if t.Kind == KindReference && t.Target != nil && t.Target.Name != "" && t.Target.Kind != KindReference {
+		if _, taken := g.entries[t.Target]; !taken {
+			g.entries[t.Target] = entry
+		}
+	}
+}
+
+// nameValues gives a Go name to each value of the modules.
+func (g *generator) nameValues(modules []*Module) map[*ValueAssignment]string {
 	valueNames := map[*ValueAssignment]string{}
 	for _, module := range modules {
 		for _, key := range module.values.keys {
@@ -182,13 +209,7 @@ func (g *generator) run(texts []string) *GeneratedCode {
 			valueNames[module.values.at(key)] = uniqueName(name, g.used)
 		}
 	}
-	code := &GeneratedCode{Files: []GeneratedFile{{Name: "schema_asn1.go", Text: g.holder(texts)}}}
-	names := map[string]bool{"schema_asn1.go": true}
-	for _, module := range modules {
-		code.Files = append(code.Files, GeneratedFile{Name: uniqueFile(fileNameOf(module.Name), names), Text: g.moduleFile(module, valueNames)})
-	}
-	code.Warnings = g.warnings
-	return code
+	return valueNames
 }
 
 func uniqueFile(name string, used map[string]bool) string {
@@ -264,29 +285,7 @@ func sameTokens(a, b string) bool {
 func (g *generator) moduleFile(module *Module, valueNames map[*ValueAssignment]string) string {
 	g.usesLibrary, g.usesBig, g.usesTime, g.usesStrconv = false, false, false, false
 	var body strings.Builder
-	var constants, variables strings.Builder
-	for _, key := range module.values.keys {
-		assignment := module.values.at(key)
-		value := assignment.Value
-		name := valueNames[assignment]
-		switch {
-		case value == nil:
-		case value.ObjectIdentifier != "":
-			constants.WriteString(docComment(asn1Prefix+assignment.String(), "\t"))
-			fmt.Fprintf(&constants, "\t%s = %s\n", name, strconv.Quote(value.ObjectIdentifier))
-		case value.Number != nil && value.Number.IsInt64():
-			constants.WriteString(docComment(asn1Prefix+assignment.String(), "\t"))
-			fmt.Fprintf(&constants, "\t%s = %s\n", name, value.Number.String())
-		case value.Number != nil:
-			g.usesBig = true
-			variables.WriteString(docComment(asn1Prefix+assignment.String(), ""))
-			fmt.Fprintf(&variables, "var %s, _ = new(big.Int).SetString(%s, 10)\n\n", name, strconv.Quote(value.Number.String()))
-		}
-	}
-	if constants.Len() > 0 {
-		body.WriteString("const (\n" + constants.String() + ")\n\n")
-	}
-	body.WriteString(variables.String())
+	g.writeValues(&body, module, valueNames)
 
 	for _, key := range module.types.keys {
 		t := module.types.at(key)
@@ -313,6 +312,43 @@ func (g *generator) moduleFile(module *Module, valueNames map[*ValueAssignment]s
 	var code strings.Builder
 	code.WriteString(generatedHeader)
 	fmt.Fprintf(&code, "package %s\n", g.options.Package)
+	g.writeImports(&code)
+	if text := strings.TrimRight(body.String(), "\n"); text != "" {
+		code.WriteString("\n" + text + "\n")
+	}
+	return code.String()
+}
+
+// writeValues writes the values of a module: constants for the object identifiers and the
+// numbers, variables for the numbers a constant can't hold.
+func (g *generator) writeValues(body *strings.Builder, module *Module, valueNames map[*ValueAssignment]string) {
+	var constants, variables strings.Builder
+	for _, key := range module.values.keys {
+		assignment := module.values.at(key)
+		value := assignment.Value
+		name := valueNames[assignment]
+		switch {
+		case value == nil:
+		case value.ObjectIdentifier != "":
+			constants.WriteString(docComment(asn1Prefix+assignment.String(), "\t"))
+			fmt.Fprintf(&constants, "\t%s = %s\n", name, strconv.Quote(value.ObjectIdentifier))
+		case value.Number != nil && value.Number.IsInt64():
+			constants.WriteString(docComment(asn1Prefix+assignment.String(), "\t"))
+			fmt.Fprintf(&constants, "\t%s = %s\n", name, value.Number.String())
+		case value.Number != nil:
+			g.usesBig = true
+			variables.WriteString(docComment(asn1Prefix+assignment.String(), ""))
+			fmt.Fprintf(&variables, "var %s, _ = new(big.Int).SetString(%s, 10)\n\n", name, strconv.Quote(value.Number.String()))
+		}
+	}
+	if constants.Len() > 0 {
+		body.WriteString("const (\n" + constants.String() + ")\n\n")
+	}
+	body.WriteString(variables.String())
+}
+
+// standardImports gives the packages of the standard library the file being written uses.
+func (g *generator) standardImports() []string {
 	var standard []string
 	if g.usesBig {
 		standard = append(standard, "math/big")
@@ -323,23 +359,26 @@ func (g *generator) moduleFile(module *Module, valueNames map[*ValueAssignment]s
 	if g.usesTime {
 		standard = append(standard, "time")
 	}
-	if len(standard) > 0 || g.usesLibrary {
-		code.WriteString("\nimport (\n")
-		for _, path := range standard {
-			fmt.Fprintf(&code, "\t%s\n", strconv.Quote(path))
-		}
-		if g.usesLibrary {
-			if len(standard) > 0 {
-				code.WriteString("\n")
-			}
-			fmt.Fprintf(&code, "\tminiber %s\n", strconv.Quote(g.options.Import))
-		}
-		code.WriteString(")\n")
+	return standard
+}
+
+// writeImports writes the imports of the file being written, if it has any.
+func (g *generator) writeImports(code *strings.Builder) {
+	standard := g.standardImports()
+	if len(standard) == 0 && !g.usesLibrary {
+		return
 	}
-	if text := strings.TrimRight(body.String(), "\n"); text != "" {
-		code.WriteString("\n" + text + "\n")
+	code.WriteString("\nimport (\n")
+	for _, path := range standard {
+		fmt.Fprintf(code, "\t%s\n", strconv.Quote(path))
 	}
-	return code.String()
+	if g.usesLibrary {
+		if len(standard) > 0 {
+			code.WriteString("\n")
+		}
+		fmt.Fprintf(code, "\tminiber %s\n", strconv.Quote(g.options.Import))
+	}
+	code.WriteString(")\n")
 }
 
 // declare writes the declaration of the Go type of an ASN.1 type, with the constants and the
@@ -516,13 +555,7 @@ func (g *generator) structBody(s shape, entry *generated) string {
 	members, skipped := membersOf(s.typ)
 	var body strings.Builder
 	for _, m := range members {
-		optional := m.optional
-		if !optional {
-			// A type that holds itself, with nothing that lets it end: Go needs a pointer there.
-			if inner := g.shape(m.typ); inner.kind == shapeStruct && g.entries[inner.typ] == entry {
-				optional = true
-			}
-		}
+		optional := m.optional || g.holdsItself(m.typ, entry)
 		text := g.text(m.typ, entry.name+m.key, optional)
 		switch {
 		case m.name == "":
@@ -531,20 +564,9 @@ func (g *generator) structBody(s shape, entry *generated) string {
 			body.WriteString(docComment(fmt.Sprintf("DEFAULT %v: nil stands for it.", m.defaultValue), "\t"))
 		}
 		fmt.Fprintf(&body, "\t%s %s %s\n", m.key, text, fieldTag(m.name, ""))
-		if m.decodedKind == decodedNone {
-			continue
+		if m.decodedKind != decodedNone {
+			g.decodedField(&body, m, entry)
 		}
-		g.usesLibrary = true
-		decoded, what := "*miniber.Element", "with the type the object set of the schema gives for it"
-		switch m.decodedKind {
-		case decodedList:
-			decoded = "[]*miniber.Element"
-		case decodedTyped:
-			decoded, what = g.text(m.decodedType, entry.name+m.decodedKey, true), "with the type the schema says it contains"
-		}
-		body.WriteString(docComment(fmt.Sprintf("The value in %s as it was when this value was decoded, %s. Nil if there is none, or "+
-			"if the value was not decoded. It is not used to encode.", m.key, what), "\t"))
-		fmt.Fprintf(&body, "\t%s %s %s\n", m.decodedKey, decoded, fieldTag(m.name, tagDecoded))
 	}
 	if skipped > 0 {
 		g.warnings = append(g.warnings, g.declaring+": only one component without a name per type is supported: the others are not generated.")
@@ -558,6 +580,28 @@ func (g *generator) structBody(s shape, entry *generated) string {
 		return emptyStruct
 	}
 	return "struct {\n" + body.String() + "}"
+}
+
+// holdsItself reports a component whose type is the struct being written, with nothing that lets
+// it end: Go needs a pointer there.
+func (g *generator) holdsItself(t *Type, entry *generated) bool {
+	inner := g.shape(t)
+	return inner.kind == shapeStruct && g.entries[inner.typ] == entry
+}
+
+// decodedField writes the field that holds the decoded value of a component.
+func (g *generator) decodedField(body *strings.Builder, m member, entry *generated) {
+	g.usesLibrary = true
+	decoded, what := "*miniber.Element", "with the type the object set of the schema gives for it"
+	switch m.decodedKind {
+	case decodedList:
+		decoded = "[]*miniber.Element"
+	case decodedTyped:
+		decoded, what = g.text(m.decodedType, entry.name+m.decodedKey, true), "with the type the schema says it contains"
+	}
+	body.WriteString(docComment(fmt.Sprintf("The value in %s as it was when this value was decoded, %s. Nil if there is none, or "+
+		"if the value was not decoded. It is not used to encode.", m.key, what), "\t"))
+	fmt.Fprintf(body, "\t%s %s %s\n", m.decodedKey, decoded, fieldTag(m.name, tagDecoded))
 }
 
 func (g *generator) choiceBody(s shape, entry *generated) string {

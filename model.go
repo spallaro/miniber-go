@@ -654,13 +654,7 @@ func (t *Type) clone() *Type {
 func (t *Type) String() string {
 	var text strings.Builder
 	if t.Tag != nil {
-		text.WriteString(t.Tag.String() + " ")
-		switch t.TagMode {
-		case ExplicitMode:
-			text.WriteString("EXPLICIT ")
-		case ImplicitMode:
-			text.WriteString("IMPLICIT ")
-		}
+		t.writeTag(&text)
 	}
 	switch t.Kind {
 	case KindReference:
@@ -669,28 +663,9 @@ func (t *Type) String() string {
 		}
 		text.WriteString(t.ReferenceName)
 	case KindSequence, KindSet, KindChoice:
-		text.WriteString(map[TypeKind]string{KindSequence: "SEQUENCE", KindSet: "SET", KindChoice: "CHOICE"}[t.Kind])
-		text.WriteString(" { " + joinStrings(t.Components, ", "))
-		if t.IsExtensible {
-			if len(t.Components) > 0 {
-				text.WriteString(", ...")
-			} else {
-				text.WriteString("...")
-			}
-		}
-		text.WriteString(" }")
+		t.writeComponents(&text)
 	case KindSequenceOf, KindSetOf:
-		if t.Kind == KindSequenceOf {
-			text.WriteString("SEQUENCE OF ")
-		} else {
-			text.WriteString("SET OF ")
-		}
-		if t.ElementName != "" {
-			text.WriteString(t.ElementName + " ")
-		}
-		if t.ElementType != nil {
-			text.WriteString(t.ElementType.String())
-		}
+		t.writeCollection(&text)
 	case KindAny:
 		if t.DefinedBy != "" {
 			text.WriteString("ANY DEFINED BY " + t.DefinedBy)
@@ -710,6 +685,46 @@ func (t *Type) String() string {
 		}
 	}
 	return text.String()
+}
+
+// writeTag writes the tag of the type, and how it is applied.
+func (t *Type) writeTag(text *strings.Builder) {
+	text.WriteString(t.Tag.String() + " ")
+	switch t.TagMode {
+	case ExplicitMode:
+		text.WriteString("EXPLICIT ")
+	case ImplicitMode:
+		text.WriteString("IMPLICIT ")
+	}
+}
+
+// writeComponents writes a SEQUENCE, a SET or a CHOICE with its components.
+func (t *Type) writeComponents(text *strings.Builder) {
+	text.WriteString(map[TypeKind]string{KindSequence: "SEQUENCE", KindSet: "SET", KindChoice: "CHOICE"}[t.Kind])
+	text.WriteString(" { " + joinStrings(t.Components, ", "))
+	if t.IsExtensible {
+		if len(t.Components) > 0 {
+			text.WriteString(", ...")
+		} else {
+			text.WriteString("...")
+		}
+	}
+	text.WriteString(" }")
+}
+
+// writeCollection writes a SEQUENCE OF or a SET OF with its element.
+func (t *Type) writeCollection(text *strings.Builder) {
+	if t.Kind == KindSequenceOf {
+		text.WriteString("SEQUENCE OF ")
+	} else {
+		text.WriteString("SET OF ")
+	}
+	if t.ElementName != "" {
+		text.WriteString(t.ElementName + " ")
+	}
+	if t.ElementType != nil {
+		text.WriteString(t.ElementType.String())
+	}
 }
 
 func keywordFor(kind TypeKind, universal UniversalType) string {

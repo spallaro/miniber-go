@@ -178,33 +178,40 @@ func TestDataNotValidInsideAnAnyIsAnErrorOfTheData(t *testing.T) {
 		{0x30, 0x06, 0x23, 0x04, 0x04, 0x02, 0x00, 0x00}, // a segment that is not a BIT STRING
 		{0x30, 0x05, 0xA0, 0x03, 0x03, 0x01, 0x09},       // inside an explicit tag
 	} {
-		element, err := schema.Decode(data, "T", 0)
-		if err != nil {
-			t.Fatalf("% X: %v", data, err)
-		}
-		for _, rules := range []EncodingRules{BER, DER, CER} {
-			_, err := schema.EncodeElement(element, rules)
-			var failure *ParseError
-			if !errors.As(err, &failure) || !strings.Contains(err.Error(), "(offset ") {
-				t.Errorf("% X, %v: %T %v", data, rules, err, err)
-			}
-		}
-		// The node given as a value, and the element inside a value.
-		for _, value := range []any{map[string]any{"a": element.Field("a").Node()}, map[string]any{"a": element.Field("a")}} {
-			_, err := schema.Encode("T", value, DER)
-			var failure *ParseError
-			if !errors.As(err, &failure) {
-				t.Errorf("% X as a value: %T %v", data, err, err)
-			}
-			if _, err := schema.Encode("C", map[string]any{"a": value}, DER); !errors.As(err, &failure) {
-				t.Errorf("% X as the contents: %T %v", data, err, err)
-			}
-		}
+		notValidInsideAnAny(t, schema, data)
 	}
 	// A value that is not valid is still an error of the value.
 	var value *ValueError
 	if _, err := schema.Encode("T", map[string]any{"a": NewBits([]byte{1}, 9)}, DER); !errors.As(err, &value) {
 		t.Errorf("a value: %T %v", err, err)
+	}
+}
+
+// notValidInsideAnAny checks that data decoded as T, not valid inside its ANY, are refused when
+// they are encoded again, as an element, a node or the contents of a string.
+func notValidInsideAnAny(t *testing.T, schema *Schema, data []byte) {
+	t.Helper()
+	element, err := schema.Decode(data, "T", 0)
+	if err != nil {
+		t.Fatalf("% X: %v", data, err)
+	}
+	for _, rules := range []EncodingRules{BER, DER, CER} {
+		_, err := schema.EncodeElement(element, rules)
+		var failure *ParseError
+		if !errors.As(err, &failure) || !strings.Contains(err.Error(), "(offset ") {
+			t.Errorf("% X, %v: %T %v", data, rules, err, err)
+		}
+	}
+	// The node given as a value, and the element inside a value.
+	for _, value := range []any{map[string]any{"a": element.Field("a").Node()}, map[string]any{"a": element.Field("a")}} {
+		_, err := schema.Encode("T", value, DER)
+		var failure *ParseError
+		if !errors.As(err, &failure) {
+			t.Errorf("% X as a value: %T %v", data, err, err)
+		}
+		if _, err := schema.Encode("C", map[string]any{"a": value}, DER); !errors.As(err, &failure) {
+			t.Errorf("% X as the contents: %T %v", data, err, err)
+		}
 	}
 }
 
@@ -297,6 +304,13 @@ func TestMessagesQuoteTheStartOfTheData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	integersAreQuotedShort(t, schema)
+	namesAreQuotedShort(t, schema)
+}
+
+// integersAreQuotedShort checks the messages for an INTEGER that doesn't fit the type of a field.
+func integersAreQuotedShort(t *testing.T, schema *Schema) {
+	t.Helper()
 	type small struct {
 		A int64 `miniber:"a"`
 	}
@@ -332,6 +346,12 @@ func TestMessagesQuoteTheStartOfTheData(t *testing.T) {
 		err.Error() != "T.a: 256 is out of the range of its type, and doesn't fit uint8." {
 		t.Errorf("256: %v", err)
 	}
+}
+
+// namesAreQuotedShort checks the messages for long names and values read from JSON and XML, or given.
+func namesAreQuotedShort(t *testing.T, schema *Schema) {
+	t.Helper()
+	var parse *ParseError
 	// Names and values read from JSON and XML.
 	long := strings.Repeat("x", 100_000)
 	short := strings.Repeat("x", 64) + "..."
@@ -733,6 +753,232 @@ func TestGeneratedGoForTypesWithoutFields(t *testing.T) {
 	for _, want := range []string{"M.C: an alternative without a name is not generated.", "M.WC: an alternative without a name is not generated."} {
 		if !strings.Contains(warnings, want) {
 			t.Errorf("%q is not in the warnings: %s", want, warnings)
+		}
+	}
+}
+
+// parserCases are bodies of a module, with what reading them gives: the error, and the
+// diagnostics with " | " between them.
+var parserCases = []struct {
+	name, body, failure, diagnostics string
+}{
+	{"exports not closed", "EXPORTS A",
+		"Expected \";\" at the end of EXPORTS. (module M, line 1, column 35)",
+		""},
+	{"assigned identifier by name", "IMPORTS A FROM N n-id; T ::= INTEGER",
+		"",
+		"Module N is not given: types imported from it can't be resolved."},
+	{"parameters not understood", "T{X Y} ::= INTEGER U ::= BOOLEAN",
+		"",
+		"Parameterized assignment T is not supported: skipped. | Information object (set) INTEGER is not supported: skipped."},
+	{"parameters not closed", "T{X",
+		"Module M has no END. (module M, line 1, column 32)",
+		""},
+	{"parameter given twice", "P{X, X} ::= X U ::= BOOLEAN",
+		"",
+		"Parameterized assignment P is not supported: skipped. | Information object (set) X is not supported: skipped."},
+	{"parameter without a governor", "P{:x} ::= INTEGER U ::= BOOLEAN",
+		"",
+		"Parameterized assignment P is not supported: skipped. | Information object (set) INTEGER is not supported: skipped."},
+	{"parameter with a governor of more words", "P{INTEGER (0..5):max} ::= INTEGER (0..max) U ::= P{3}",
+		"",
+		""},
+	{"parameter with nested braces", "P{A{B}:x} ::= INTEGER U ::= BOOLEAN",
+		"",
+		""},
+	{"macro", "OPERATION MACRO ::= BEGIN x y END T ::= INTEGER",
+		"",
+		"MACRO OPERATION is not supported: skipped."},
+	{"macro without END", "OPERATION MACRO ::= BEGIN x y",
+		"Module M has no END. (module M, line 1, column 58)",
+		""},
+	{"no assignment", "T U V",
+		"Expected \"::=\" after \"T\", found \"U\". (module M, line 1, column 27)",
+		""},
+	{"parameterized value set", "S{INTEGER:max} INTEGER ::= { 1..max } T ::= S{5}",
+		"",
+		""},
+	{"parameterized value set twice", "S{INTEGER:max} INTEGER ::= { 1..max } S{INTEGER:max} INTEGER ::= { 1..max }",
+		"S is defined twice. (module M, line 1, column 63)",
+		""},
+	{"parameterized type twice", "P{X} ::= X P{X} ::= X",
+		"P is defined twice. (module M, line 1, column 36)",
+		""},
+	{"parameterized type not understood", "P{X} ::= SEQUENCE { a } T ::= INTEGER",
+		"",
+		""},
+	{"parameterized class", "C{T} ::= CLASS { &v T } S C{INTEGER} ::= { { &v 1 } }",
+		"",
+		""},
+	{"parameterized class twice", "C{T} ::= CLASS { &v T } C{T} ::= CLASS { &v T }",
+		"C is defined twice. (module M, line 1, column 49)",
+		""},
+	{"parameterized class not understood", "C{T} ::= CLASS { &v } U ::= BOOLEAN",
+		"",
+		""},
+	{"object set of a class of another module", "S N.C ::= { a } T ::= INTEGER",
+		"",
+		"Module N is not given: N.C can't be resolved. | Information object (set) S is not supported: skipped."},
+	{"object set without braces", "C ::= CLASS { &id INTEGER } S C ::= 5 T ::= INTEGER",
+		"",
+		"Information object (set) S is not supported: skipped."},
+	{"object set twice", "C ::= CLASS { &id INTEGER } S C ::= { } S C ::= { }",
+		"S is defined twice. (module M, line 1, column 65)",
+		""},
+	{"class twice", "C ::= CLASS { &id INTEGER } C ::= CLASS { &id INTEGER }",
+		"C is defined twice. (module M, line 1, column 53)",
+		""},
+	{"parameterized value not understood", "v{X Y} INTEGER ::= 1 T ::= INTEGER",
+		"",
+		"Parameterized assignment v is not supported: skipped."},
+	{"value twice", "v INTEGER ::= 1 v INTEGER ::= 2",
+		"Value v is defined twice. (module M, line 1, column 41)",
+		""},
+	{"value set field of the type of a field", "C ::= CLASS { &Type, &Values &Type OPTIONAL, &value &Type OPTIONAL }",
+		"",
+		""},
+	{"word of a syntax in small letters", "C ::= CLASS { &id INTEGER } WITH SYNTAX { id &id } T ::= INTEGER",
+		"",
+		"Information object class C is not supported (A word of a WITH SYNTAX is in capital letters, found \"id\". (module M, line 1, column 67)): skipped."},
+	{"comma in a syntax", "C ::= CLASS { &id INTEGER, &n INTEGER } WITH SYNTAX { ID &id , N &n } o C ::= { ID 1 , N 2 }",
+		"",
+		""},
+	{"symbol in a syntax", "C ::= CLASS { &id INTEGER } WITH SYNTAX { ID ; &id } T ::= INTEGER",
+		"",
+		"Information object class C is not supported (Unexpected \";\" in a WITH SYNTAX. (module M, line 1, column 70)): skipped."},
+	{"empty syntax", "C ::= CLASS { &id INTEGER } WITH SYNTAX { } T ::= INTEGER",
+		"",
+		"Information object class C is not supported (An empty WITH SYNTAX or optional group. (module M, line 1, column 67)): skipped."},
+	{"syntax not closed", "C ::= CLASS { &id INTEGER } WITH SYNTAX { ID &id",
+		"Module M has no END. (module M, line 1, column 77)",
+		""},
+	{"field twice", "C ::= CLASS { &id INTEGER, &id INTEGER } T ::= INTEGER",
+		"",
+		"Information object class C is not supported (Field &id is defined twice. (module M, line 1, column 64)): skipped."},
+	{"syntax with a field that is not there", "C ::= CLASS { &id INTEGER } WITH SYNTAX { ID &other } T ::= INTEGER",
+		"",
+		"Information object class C is not supported (WITH SYNTAX names &other, which is not a field of the class. (module M, line 1, column 25)): skipped."},
+	{"class given for a parameter",
+		"C ::= CLASS { &id INTEGER UNIQUE, &Type } o C ::= { &id 1, &Type BOOLEAN } " +
+			"P{KIND, KIND:Set, KIND:one} ::= SEQUENCE { id KIND.&id({Set}), value KIND.&Type({Set}{@id}) } " +
+			"T ::= P{C, {o}, o} U ::= P{M.C, {o}, {&id 2, &Type NULL}}",
+		"",
+		""},
+	{"object set for a parameter without braces",
+		"C ::= CLASS { &id INTEGER UNIQUE } o C ::= { &id 1 } P{KIND, KIND:Set} ::= SEQUENCE { id KIND.&id({Set}) } T ::= P{C, o}",
+		"",
+		"Parameterized type P{...} is not supported (Expected an object set in braces for Set, found \"o\". (module M, line 1, column 143)): its values are kept as plain nodes."},
+	{"more arguments than parameters", "P{X} ::= X T ::= P{INTEGER, BOOLEAN}",
+		"",
+		"Parameterized type P{...} is not supported (Expected 1 parameter(s), found more. (module M, line 1, column 51)): its values are kept as plain nodes."},
+	{"value set for a parameter", "P{INTEGER:Set} ::= INTEGER (Set) T ::= P{{1 | 2}} U ::= P{5}",
+		"",
+		"Parameterized type P{...} is not supported (Expected a set of values in braces for Set, found \"5\". (module M, line 1, column 83)): its values are kept as plain nodes."},
+	{"tag number by name", "n INTEGER ::= 3 T ::= [n] INTEGER",
+		"",
+		""},
+	{"tag number not defined", "T ::= [n] INTEGER",
+		"Tag number n must be an INTEGER value defined before it. (module M, line 1, column 32)",
+		""},
+	{"tag number not a number", "T ::= [(] INTEGER",
+		"Expected a tag number, found \"(\". (module M, line 1, column 32)",
+		""},
+	{"tag classes", "T ::= SEQUENCE { a [UNIVERSAL 30] INTEGER, b [APPLICATION 1] INTEGER, c [PRIVATE 2] INTEGER }",
+		"",
+		""},
+	{"other types", "T ::= SEQUENCE { a EXTERNAL, b OID-IRI, c RELATIVE-OID-IRI, d EMBEDDED PDV, e CHARACTER STRING }",
+		"",
+		""},
+	{"instance of a type", "T ::= INSTANCE OF INTEGER",
+		"INSTANCE OF needs an information object class: INTEGER is a type. (module M, line 1, column 31)",
+		""},
+	{"named number without a number", "T ::= INTEGER { a }",
+		"Expected \"(\" and a number after \"a\". (module M, line 1, column 43)",
+		""},
+	{"value of another module", "v INTEGER ::= N.x",
+		"",
+		""},
+	{"value of a choice", "C ::= CHOICE { a INTEGER } v C ::= a : 5",
+		"",
+		""},
+	{"value given for a parameter", "P{INTEGER:max} ::= INTEGER (0..max) T ::= SEQUENCE { a P{5} DEFAULT 1 }",
+		"",
+		""},
+	{"assignment on the same line after one not understood", "A{X Y} ::= INTEGER b INTEGER ::= 1 C ::= BOOLEAN",
+		"",
+		"Parameterized assignment A is not supported: skipped."},
+	{"brace before an assignment not understood", "A{X Y} ::= INTEGER } ::= 5",
+		"Expected an assignment, found \"}\". (module M, line 1, column 44)",
+		""},
+	{"not a type", "T ::= 5",
+		"Expected a type, found \"5\". (module M, line 1, column 31)",
+		""},
+	{"not a type by name", "T ::= t",
+		"Expected a type, found \"t\". (module M, line 1, column 31)",
+		""},
+	{"selection type", "C ::= CHOICE { a INTEGER, b BOOLEAN } T ::= a < C",
+		"",
+		""},
+	{"extension group with a version", "T ::= SEQUENCE { a INTEGER, ..., [[ 2: b INTEGER, c BOOLEAN ]], ... ! 1, d NULL }",
+		"",
+		""},
+	{"enumeration with an extension", "T ::= ENUMERATED { a, b(5), ... ! 1, c }",
+		"",
+		""},
+	{"object identifier with names", "v OBJECT IDENTIFIER ::= { iso(1) member-body(2) n(n2) 5 } n2 INTEGER ::= 3",
+		"",
+		""},
+	{"components without names", "T ::= SEQUENCE { INTEGER, BOOLEAN, N.Other, BOOLEAN, boolean2 NULL }",
+		"",
+		"Module N is not given: N.Other can't be resolved."},
+	{"binary string not closed", "v BIT STRING ::= '0101",
+		"Binary or hexadecimal string not closed. (line 1, column 42)",
+		""},
+	{"binary string not valid", "v BIT STRING ::= '0102'B",
+		"Invalid binary or hexadecimal string. (line 1, column 42)",
+		""},
+	{"string not closed", `v UTF8String ::= "abc`,
+		"String not closed. (line 1, column 42)",
+		""},
+	{"comment not closed", "T ::= INTEGER /* a /* b */",
+		"Comment not closed. (line 1, column 39)",
+		""},
+	{"object for a parameter",
+		"C ::= CLASS { &id INTEGER UNIQUE } o C ::= { &id 1 } P{C:one} ::= SEQUENCE { id C.&id({one}) } " +
+			"Q{C:two} ::= P{two} T ::= Q{o} U ::= P{{&id 2}}",
+		"",
+		""},
+	{"parameter of a kind that is not supported", "P{N.C:x} ::= INTEGER T ::= P{5}",
+		"",
+		""},
+	{"table constraint with components",
+		"C ::= CLASS { &id INTEGER UNIQUE, &Type } Set C ::= { { &id 1, &Type BOOLEAN } } " +
+			"T ::= SEQUENCE { id C.&id({Set}), inner SEQUENCE { value C.&Type({Set}{@.id, @..id}) } }",
+		"",
+		""},
+	{"comments", "T ::= INTEGER -- one -- /* two /* three */ \n */ U ::= BOOLEAN -- four\n v UTF8String ::= \"a\"\"b\nc\" w OCTET STRING ::= 'AB\n cd'H",
+		"",
+		""},
+}
+
+func TestParserCases(t *testing.T) {
+	for _, c := range parserCases {
+		schema, err := ParseSchema(hostileModule(c.body))
+		failure := ""
+		if err != nil {
+			failure = err.Error()
+		}
+		var diagnostics []string
+		if schema != nil {
+			for _, d := range schema.Diagnostics() {
+				diagnostics = append(diagnostics, d.Message)
+			}
+		}
+		if failure != c.failure {
+			t.Errorf("%s: got the error %q, want %q", c.name, failure, c.failure)
+		}
+		if got := strings.Join(diagnostics, " | "); got != c.diagnostics {
+			t.Errorf("%s: got the diagnostics %q, want %q", c.name, got, c.diagnostics)
 		}
 	}
 }

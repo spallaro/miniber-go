@@ -53,6 +53,13 @@ func run(args []string, out, errors io.Writer) int {
 	return 0
 }
 
+// request is what the arguments of generate ask for.
+type request struct {
+	sources []string
+	options miniber.GenerateOptions
+	folder  string
+}
+
 func generate(args []string, out, warnings io.Writer) error {
 	if len(args) == 0 || contains(args, "--help") || contains(args, "-h") {
 		fmt.Fprint(out, usage)
@@ -61,80 +68,17 @@ func generate(args []string, out, warnings io.Writer) error {
 	if args[0] != "generate" {
 		return refuse("Unknown command: %s.\n\n%s", args[0], usage)
 	}
-	var sources []string
-	var options miniber.GenerateOptions
-	folder := ""
-	for i := 1; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case arg == "--out" || arg == "--package" || arg == "--import":
-			if i+1 >= len(args) {
-				return refuse("%s needs a value.", arg)
-			}
-			i++
-			switch arg {
-			case "--out":
-				folder = args[i]
-			case "--package":
-				options.Package = args[i]
-			default:
-				options.Import = args[i]
-			}
-		case arg == "--int64":
-			options.Int64 = true
-		case strings.HasPrefix(arg, "--"):
-			return refuse("Unknown option: %s.\n\n%s", arg, usage)
-		default:
-			sources = append(sources, arg)
-		}
+	asked, err := readArguments(args)
+	if err != nil {
+		return err
 	}
-	if len(sources) == 0 {
-		return refuse("No modules given.")
+	if err := asked.check(); err != nil {
+		return err
 	}
-	if folder == "" {
-		return refuse("--out is needed: the folder to write the files in.")
+	files, err := moduleFiles(asked.sources)
+	if err != nil {
+		return err
 	}
-	if options.Package == "" {
-		absolute, err := filepath.Abs(folder)
-		if err != nil {
-			return refuse(nameAndError, folder, err)
-		}
-		options.Package = packageName(filepath.Base(absolute))
-	}
-	if !isPackageName(options.Package) {
-		return refuse("%s can't be the name of a Go package.", options.Package)
-	}
-
-	var files []string
-	for _, source := range sources {
-		info, err := os.Stat(source)
-		if err != nil {
-			return refuse("%s: not found.", source)
-		}
-		if !info.IsDir() {
-			files = append(files, source)
-			continue
-		}
-		entries, err := os.ReadDir(source)
-		if err != nil {
-			return refuse(nameAndError, source, err)
-		}
-		var names []string
-		for _, entry := range entries {
-			extension := strings.ToLower(filepath.Ext(entry.Name()))
-			if !entry.IsDir() && (extension == ".asn" || extension == ".asn1") {
-				names = append(names, entry.Name())
-			}
-		}
-		if len(names) == 0 {
-			return refuse("%s: no .asn or .asn1 files.", source)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			files = append(files, filepath.Join(source, name))
-		}
-	}
-
 	texts := make([]string, len(files))
 	for i, file := range files {
 		text, err := os.ReadFile(file)
@@ -143,7 +87,7 @@ func generate(args []string, out, warnings io.Writer) error {
 		}
 		texts[i] = string(text)
 	}
-	code, err := miniber.GenerateGo(texts, options)
+	code, err := miniber.GenerateGo(texts, asked.options)
 	if err != nil {
 		var failure *miniber.SchemaError
 		if !errors.As(err, &failure) {
@@ -154,16 +98,110 @@ func generate(args []string, out, warnings io.Writer) error {
 	for _, warning := range code.Warnings {
 		fmt.Fprintf(warnings, "warning: %s\n", warning)
 	}
-	if err := os.MkdirAll(folder, 0o755); err != nil {
-		return refuse(nameAndError, folder, err)
+	if err := os.MkdirAll(asked.folder, 0o755); err != nil {
+		return refuse(nameAndError, asked.folder, err)
 	}
 	for _, file := range code.Files {
-		if err := os.WriteFile(filepath.Join(folder, file.Name), []byte(file.Text), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(asked.folder, file.Name), []byte(file.Text), 0o644); err != nil {
 			return refuse(nameAndError, file.Name, err)
 		}
 	}
-	fmt.Fprintf(out, "%d files written in %s.\n", len(code.Files), folder)
+	fmt.Fprintf(out, "%d files written in %s.\n", len(code.Files), asked.folder)
 	return nil
+}
+
+// readArguments reads the arguments after the name of the command: the modules and the options.
+func readArguments(args []string) (*request, error) {
+	asked := &request{}
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--out" || arg == "--package" || arg == "--import":
+			if i+1 >= len(args) {
+				return nil, refuse("%s needs a value.", arg)
+			}
+			i++
+			switch arg {
+			case "--out":
+				asked.folder = args[i]
+			case "--package":
+				asked.options.Package = args[i]
+			default:
+				asked.options.Import = args[i]
+			}
+		case arg == "--int64":
+			asked.options.Int64 = true
+		case strings.HasPrefix(arg, "--"):
+			return nil, refuse("Unknown option: %s.\n\n%s", arg, usage)
+		default:
+			asked.sources = append(asked.sources, arg)
+		}
+	}
+	return asked, nil
+}
+
+// check says what is missing or wrong in what was asked, and gives the package its default name.
+func (r *request) check() error {
+	if len(r.sources) == 0 {
+		return refuse("No modules given.")
+	}
+	if r.folder == "" {
+		return refuse("--out is needed: the folder to write the files in.")
+	}
+	if r.options.Package == "" {
+		absolute, err := filepath.Abs(r.folder)
+		if err != nil {
+			return refuse(nameAndError, r.folder, err)
+		}
+		r.options.Package = packageName(filepath.Base(absolute))
+	}
+	if !isPackageName(r.options.Package) {
+		return refuse("%s can't be the name of a Go package.", r.options.Package)
+	}
+	return nil
+}
+
+// moduleFiles gives the files of the modules: those given, and those of the folders given.
+func moduleFiles(sources []string) ([]string, error) {
+	var files []string
+	for _, source := range sources {
+		info, err := os.Stat(source)
+		if err != nil {
+			return nil, refuse("%s: not found.", source)
+		}
+		if !info.IsDir() {
+			files = append(files, source)
+			continue
+		}
+		names, err := moduleNamesIn(source)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range names {
+			files = append(files, filepath.Join(source, name))
+		}
+	}
+	return files, nil
+}
+
+// moduleNamesIn gives the names of the .asn and .asn1 files of a folder, sorted.
+func moduleNamesIn(folder string) ([]string, error) {
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return nil, refuse(nameAndError, folder, err)
+	}
+	var names []string
+	for _, entry := range entries {
+		extension := strings.ToLower(filepath.Ext(entry.Name()))
+		if !entry.IsDir() && (extension == ".asn" || extension == ".asn1") {
+			names = append(names, entry.Name())
+		}
+	}
+	if len(names) == 0 {
+		return nil, refuse("%s: no .asn or .asn1 files.", folder)
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 func contains(args []string, one string) bool {

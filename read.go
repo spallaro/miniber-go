@@ -181,57 +181,73 @@ func (n *Node) readOID(relative bool) (string, error) {
 	text := make([]byte, 0, len(c)*4)
 	first := true
 	for i := 0; i < len(c); {
-		// 8.19.2: subidentifier, base 128, bit 8 set on all but the last octet, no leading 0x80.
-		if c[i] == 0x80 {
-			return "", n.errorf("%s subidentifier with a leading 0x80 octet", typeName)
-		}
-		// The end of the subidentifier is found first, so its size is checked before it is read.
 		start := i
-		for i < len(c) && c[i]&0x80 != 0 {
-			i++
+		i, err = n.subidentifierEnd(c, start, typeName)
+		if err != nil {
+			return "", err
 		}
-		if i >= len(c) {
-			return "", n.errorf("%s ends inside a subidentifier", typeName)
-		}
-		i++
-		octets := i - start
-		if octets > MaxOIDSubidentifierOctets {
-			return "", n.errorf("%s subidentifier of %d octets is too long (maximum %d)", typeName, octets, MaxOIDSubidentifierOctets)
-		}
-		if first && !relative {
-			text = append(text, '0')
-		} else if !first {
+		if !first {
 			text = append(text, '.')
 		}
 		// Up to 9 octets (63 bits) fit 64 bits; longer ones (e.g. 128-bit UUID arcs) don't.
-		if octets <= 9 {
-			var value uint64
-			for _, octet := range c[start:i] {
-				value = value<<7 | uint64(octet&0x7f)
-			}
-			if first && !relative {
-				// 8.19.4: the first subidentifier holds the first two arcs.
-				arc := min(value/40, 2)
-				text[len(text)-1] = '0' + byte(arc)
-				text = append(text, '.')
-				value -= arc * 40
-			}
-			text = strconv.AppendUint(text, value, 10)
+		if i-start <= 9 {
+			text = appendArcText(text, c[start:i], first && !relative)
 		} else {
-			value := new(big.Int)
-			for _, octet := range c[start:i] {
-				value.Lsh(value, 7).Or(value, big.NewInt(int64(octet&0x7f)))
-			}
-			if first && !relative {
-				text[len(text)-1] = '2'
-				text = append(text, '.')
-				value.Sub(value, big.NewInt(80))
-			}
-			text = value.Append(text, 10)
+			text = appendLongArcText(text, c[start:i], first && !relative)
 		}
 		first = false
 	}
 	return string(text), nil
+}
+
+// subidentifierEnd gives the index after the subidentifier that starts at start, once checked.
+func (n *Node) subidentifierEnd(c []byte, start int, typeName string) (int, error) {
+	// 8.19.2: subidentifier, base 128, bit 8 set on all but the last octet, no leading 0x80.
+	if c[start] == 0x80 {
+		return 0, n.errorf("%s subidentifier with a leading 0x80 octet", typeName)
+	}
+	// The end of the subidentifier is found first, so its size is checked before it is read.
+	i := start
+	for i < len(c) && c[i]&0x80 != 0 {
+		i++
+	}
+	if i >= len(c) {
+		return 0, n.errorf("%s ends inside a subidentifier", typeName)
+	}
+	i++
+	octets := i - start
+	if octets > MaxOIDSubidentifierOctets {
+		return 0, n.errorf("%s subidentifier of %d octets is too long (maximum %d)", typeName, octets, MaxOIDSubidentifierOctets)
+	}
+	return i, nil
+}
+
+// appendArcText appends the text of a subidentifier of up to 9 octets; firstTwoArcs says it holds two arcs.
+func appendArcText(text, octets []byte, firstTwoArcs bool) []byte {
+	var value uint64
+	for _, octet := range octets {
+		value = value<<7 | uint64(octet&0x7f)
+	}
+	if firstTwoArcs {
+		// 8.19.4: the first subidentifier holds the first two arcs.
+		arc := min(value/40, 2)
+		text = append(text, '0'+byte(arc), '.')
+		value -= arc * 40
+	}
+	return strconv.AppendUint(text, value, 10)
+}
+
+// appendLongArcText appends the text of a subidentifier of more than 9 octets, as appendArcText does.
+func appendLongArcText(text, octets []byte, firstTwoArcs bool) []byte {
+	value := new(big.Int)
+	for _, octet := range octets {
+		value.Lsh(value, 7).Or(value, big.NewInt(int64(octet&0x7f)))
+	}
+	if firstTwoArcs {
+		text = append(text, '2', '.')
+		value.Sub(value, big.NewInt(80))
+	}
+	return value.Append(text, 10)
 }
 
 // ReadString reads a character string, as the universal tag of the node says. For a string under
@@ -268,47 +284,65 @@ func (n *Node) ReadStringAs(stringType UniversalType) (string, error) {
 		}
 		return string(c), nil
 	case TypeBMPString:
-		if len(c)%2 != 0 {
-			return "", n.errorf("BMPString length must be a multiple of 2")
-		}
-		// UTF-16, big-endian: a surrogate without its pair is not text.
-		units := make([]uint16, len(c)/2)
-		for i := range units {
-			units[i] = uint16(c[i*2])<<8 | uint16(c[i*2+1])
-		}
-		for i := 0; i < len(units); i++ {
-			unit := units[i]
-			if unit >= 0xd800 && unit <= 0xdbff {
-				if i+1 >= len(units) || units[i+1] < 0xdc00 || units[i+1] > 0xdfff {
-					return "", n.invalidString(stringType)
-				}
-				i++
-			} else if unit >= 0xdc00 && unit <= 0xdfff {
-				return "", n.invalidString(stringType)
-			}
-		}
-		return string(utf16.Decode(units)), nil
+		return n.readBMPString(c)
 	case TypeUniversalString:
-		if len(c)%4 != 0 {
-			return "", n.errorf("UniversalString length must be a multiple of 4")
-		}
-		// UTF-32, big-endian: only the characters of Unicode, and no surrogates.
-		var text strings.Builder
-		text.Grow(len(c) / 4)
-		for i := 0; i < len(c); i += 4 {
-			point := uint32(c[i])<<24 | uint32(c[i+1])<<16 | uint32(c[i+2])<<8 | uint32(c[i+3])
-			if point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff) {
-				return "", n.invalidString(stringType)
-			}
-			text.WriteRune(rune(point))
-		}
-		return text.String(), nil
+		return n.readUniversalString(c)
 	case TypeNumericString, TypePrintableString, TypeIA5String, TypeVisibleString, TypeT61String,
 		TypeVideotexString, TypeGraphicString, TypeGeneralString, TypeObjectDescriptor, TypeUTCTime,
 		TypeGeneralizedTime:
 		return latin1(c), nil
 	}
 	return "", n.errorf("%s is not a character string type", stringType)
+}
+
+// readBMPString reads the contents of a BMPString.
+func (n *Node) readBMPString(c []byte) (string, error) {
+	if len(c)%2 != 0 {
+		return "", n.errorf("BMPString length must be a multiple of 2")
+	}
+	// UTF-16, big-endian: a surrogate without its pair is not text.
+	units := make([]uint16, len(c)/2)
+	for i := range units {
+		units[i] = uint16(c[i*2])<<8 | uint16(c[i*2+1])
+	}
+	if !surrogatesArePaired(units) {
+		return "", n.invalidString(TypeBMPString)
+	}
+	return string(utf16.Decode(units)), nil
+}
+
+// surrogatesArePaired reports whether every surrogate of the UTF-16 units is one of a pair.
+func surrogatesArePaired(units []uint16) bool {
+	for i := 0; i < len(units); i++ {
+		unit := units[i]
+		if unit >= 0xd800 && unit <= 0xdbff {
+			if i+1 >= len(units) || units[i+1] < 0xdc00 || units[i+1] > 0xdfff {
+				return false
+			}
+			i++
+		} else if unit >= 0xdc00 && unit <= 0xdfff {
+			return false
+		}
+	}
+	return true
+}
+
+// readUniversalString reads the contents of a UniversalString.
+func (n *Node) readUniversalString(c []byte) (string, error) {
+	if len(c)%4 != 0 {
+		return "", n.errorf("UniversalString length must be a multiple of 4")
+	}
+	// UTF-32, big-endian: only the characters of Unicode, and no surrogates.
+	var text strings.Builder
+	text.Grow(len(c) / 4)
+	for i := 0; i < len(c); i += 4 {
+		point := uint32(c[i])<<24 | uint32(c[i+1])<<16 | uint32(c[i+2])<<8 | uint32(c[i+3])
+		if point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff) {
+			return "", n.invalidString(TypeUniversalString)
+		}
+		text.WriteRune(rune(point))
+	}
+	return text.String(), nil
 }
 
 func (n *Node) invalidString(stringType UniversalType) error {
@@ -469,59 +503,16 @@ func (n *Node) ReadReal() (float64, error) {
 func (n *Node) binaryReal(c []byte) (float64, error) {
 	first := c[0]
 	negative := first&0x40 != 0
-	var baseBits int64
-	switch (first >> 4) & 0x03 {
-	case 0:
-		baseBits = 1 // base 2
-	case 1:
-		baseBits = 3 // base 8
-	case 2:
-		baseBits = 4 // base 16
-	default:
+	baseBits := realBaseBits(first)
+	if baseBits == 0 {
 		return 0, n.errorf("reserved REAL base")
 	}
 	scale := int64(first>>2) & 0x03
-	pos := 1
-	exponentLength := int(first&0x03) + 1
-	if exponentLength == 4 {
-		if len(c) < 2 {
-			return 0, n.errorf("REAL ends before its exponent")
-		}
-		exponentLength = int(c[1])
-		pos = 2
-		if exponentLength == 0 {
-			return 0, n.errorf("REAL exponent of no octets")
-		}
+	exponent, pos, err := n.realExponent(c)
+	if err != nil {
+		return 0, err
 	}
-	if len(c) < pos+exponentLength+1 {
-		return 0, n.errorf("REAL ends before its mantissa")
-	}
-	// An exponent beyond these bounds gives zero or infinity whatever the mantissa (which is
-	// limited by the size of the data): no need for more than this.
-	const limit = int64(1) << 40
-	var exponent int64
-	if c[pos]&0x80 != 0 {
-		exponent = -1
-	}
-	for _, octet := range c[pos : pos+exponentLength] {
-		exponent = exponent*256 + int64(octet)
-		exponent = max(min(exponent, limit), -limit)
-	}
-	pos += exponentLength
-	// The mantissa, big-endian; only its 64 most significant bits matter for a float64.
-	start := pos
-	for start < len(c)-1 && c[start] == 0 {
-		start++
-	}
-	var mantissa uint64
-	var dropped int64
-	for _, octet := range c[start:] {
-		if mantissa>>56 == 0 {
-			mantissa = mantissa<<8 | uint64(octet)
-		} else {
-			dropped += 8
-		}
-	}
+	mantissa, dropped := realMantissa(c[pos:])
 	if mantissa == 0 {
 		if negative {
 			return math.Copysign(0, -1), nil
@@ -533,6 +524,67 @@ func (n *Node) binaryReal(c []byte) (float64, error) {
 		value = -value
 	}
 	return value, nil
+}
+
+// realBaseBits gives the bits of a digit of the base in the first octet of a binary REAL; 0 for
+// the reserved base.
+func realBaseBits(first byte) int64 {
+	switch (first >> 4) & 0x03 {
+	case 0:
+		return 1 // base 2
+	case 1:
+		return 3 // base 8
+	case 2:
+		return 4 // base 16
+	}
+	return 0
+}
+
+// realExponent reads the exponent of a binary REAL, and gives the index of the mantissa after it.
+func (n *Node) realExponent(c []byte) (exponent int64, pos int, err error) {
+	pos = 1
+	exponentLength := int(c[0]&0x03) + 1
+	if exponentLength == 4 {
+		if len(c) < 2 {
+			return 0, 0, n.errorf("REAL ends before its exponent")
+		}
+		exponentLength = int(c[1])
+		pos = 2
+		if exponentLength == 0 {
+			return 0, 0, n.errorf("REAL exponent of no octets")
+		}
+	}
+	if len(c) < pos+exponentLength+1 {
+		return 0, 0, n.errorf("REAL ends before its mantissa")
+	}
+	// An exponent beyond these bounds gives zero or infinity whatever the mantissa (which is
+	// limited by the size of the data): no need for more than this.
+	const limit = int64(1) << 40
+	if c[pos]&0x80 != 0 {
+		exponent = -1
+	}
+	for _, octet := range c[pos : pos+exponentLength] {
+		exponent = exponent*256 + int64(octet)
+		exponent = max(min(exponent, limit), -limit)
+	}
+	return exponent, pos + exponentLength, nil
+}
+
+// realMantissa gives the 64 most significant bits of a mantissa, and the bits dropped after them.
+func realMantissa(octets []byte) (mantissa uint64, dropped int64) {
+	// The mantissa, big-endian; only its 64 most significant bits matter for a float64.
+	start := 0
+	for start < len(octets)-1 && octets[start] == 0 {
+		start++
+	}
+	for _, octet := range octets[start:] {
+		if mantissa>>56 == 0 {
+			mantissa = mantissa<<8 | uint64(octet)
+		} else {
+			dropped += 8
+		}
+	}
+	return mantissa, dropped
 }
 
 func scaleByPowerOfTwo(value float64, power int64) float64 {
@@ -568,43 +620,41 @@ func parseDecimal(text string) (float64, bool) {
 // isDecimal reports whether the text is a sign, digits with a point somewhere among them, and an
 // exponent; the digits are the only part that must be there.
 func isDecimal(text string) bool {
-	at := func(index int) byte {
-		if index < len(text) {
-			return text[index]
-		}
-		return 0
-	}
-	isDigit := func(index int) bool { return at(index) >= '0' && at(index) <= '9' }
-	isSign := func(index int) bool { return at(index) == '+' || at(index) == '-' }
-	pos, digits := 0, 0
-	if isSign(pos) {
-		pos++
-	}
-	for isDigit(pos) {
-		pos++
-		digits++
-	}
-	if at(pos) == '.' {
-		pos++
-		for isDigit(pos) {
-			pos++
-			digits++
-		}
+	pos := skipSign(text, 0)
+	end := skipDigits(text, pos)
+	digits := end - pos
+	pos = end
+	if pos < len(text) && text[pos] == '.' {
+		end = skipDigits(text, pos+1)
+		digits += end - pos - 1
+		pos = end
 	}
 	if digits == 0 {
 		return false
 	}
-	if at(pos) == 'e' || at(pos) == 'E' {
-		pos++
-		if isSign(pos) {
-			pos++
-		}
-		if !isDigit(pos) {
+	if pos < len(text) && (text[pos] == 'e' || text[pos] == 'E') {
+		pos = skipSign(text, pos+1)
+		end = skipDigits(text, pos)
+		if end == pos {
 			return false
 		}
-		for isDigit(pos) {
-			pos++
-		}
+		pos = end
 	}
 	return pos == len(text)
+}
+
+// skipSign gives the index after the sign at pos, or pos when there is none.
+func skipSign(text string, pos int) int {
+	if pos < len(text) && (text[pos] == '+' || text[pos] == '-') {
+		return pos + 1
+	}
+	return pos
+}
+
+// skipDigits gives the index after the decimal digits that start at pos.
+func skipDigits(text string, pos int) int {
+	for pos < len(text) && text[pos] >= '0' && text[pos] <= '9' {
+		pos++
+	}
+	return pos
 }

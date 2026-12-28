@@ -92,30 +92,45 @@ func isStringUniversal(t UniversalType) bool {
 	return false
 }
 
-// shapeOf gives the shape of the values at a position: a type, a component, an item of a
-// SEQUENCE OF. With allInt64, every INTEGER is an int64, whatever its range.
-func shapeOf(position *Type, allInt64 bool) shape {
-	t := position
-	fits, rangeSeen := false, false
-	implicitString := NoUniversalType
+// shapedType follows the references from a position to the type that is not one (nil if it is
+// not there), and gives what is met on the way: whether a range says that an INTEGER fits an
+// int64, and the universal string type of an implicit tag.
+func shapedType(position *Type) (t *Type, fits bool, implicitString UniversalType) {
+	t = position
+	rangeSeen := false
+	implicitString = NoUniversalType
 	for guard := 0; ; guard++ {
 		if t == nil || guard > 1000 {
-			return shape{} // a type of a module that was not given
+			return nil, false, NoUniversalType
 		}
 		// An INTEGER is an int64 when a range says that it fits one: the first range found, from
 		// the position in.
 		if !rangeSeen && t.hasValueRange {
 			rangeSeen = true
-			fits = t.rangeMinimum != nil && t.rangeMaximum != nil &&
-				t.rangeMinimum.Cmp(minInt64) >= 0 && t.rangeMaximum.Cmp(maxInt64) <= 0
+			fits = rangeFitsInt64(t)
 		}
 		if t.Tag != nil && t.Tag.Class == ClassUniversal && t.TagMode == ImplicitMode && isStringUniversal(UniversalType(t.Tag.Number)) {
 			implicitString = UniversalType(t.Tag.Number)
 		}
 		if t.Kind != KindReference {
-			break
+			return t, fits, implicitString
 		}
 		t = t.Target
+	}
+}
+
+// rangeFitsInt64 reports whether the value range of a type has both bounds, within an int64.
+func rangeFitsInt64(t *Type) bool {
+	return t.rangeMinimum != nil && t.rangeMaximum != nil &&
+		t.rangeMinimum.Cmp(minInt64) >= 0 && t.rangeMaximum.Cmp(maxInt64) <= 0
+}
+
+// shapeOf gives the shape of the values at a position: a type, a component, an item of a
+// SEQUENCE OF. With allInt64, every INTEGER is an int64, whatever its range.
+func shapeOf(position *Type, allInt64 bool) shape {
+	t, fits, implicitString := shapedType(position)
+	if t == nil {
+		return shape{} // a type of a module that was not given
 	}
 	switch t.Kind {
 	case KindBoolean:
@@ -163,7 +178,7 @@ func goName(name string) string {
 	var text strings.Builder
 	upper := true
 	for _, c := range name {
-		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' {
+		if isGoNameCharacter(c) {
 			if upper && c >= 'a' && c <= 'z' {
 				c -= 'a' - 'A'
 			}
@@ -183,6 +198,11 @@ func goName(name string) string {
 	return result
 }
 
+// isGoNameCharacter reports whether a character of an ASN.1 name is kept in a name of Go.
+func isGoNameCharacter(c rune) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_'
+}
+
 // uniqueName gives a name not among the used ones, adding 2, 3... if needed, and takes it.
 func uniqueName(name string, used map[string]bool) string {
 	candidate := name
@@ -197,15 +217,7 @@ func uniqueName(name string, used map[string]bool) string {
 // names of their fields; skipped counts those left out, which have no name to tell them by.
 func membersOf(t *Type) (members []member, skipped int) {
 	if t.Kind == KindChoice {
-		used := map[string]bool{unknownAlternativeKey: true}
-		for _, c := range t.Components {
-			if c.Name == "" {
-				skipped++
-				continue
-			}
-			members = append(members, member{name: c.Name, key: uniqueName(goName(c.Name), used), typ: c.Type})
-		}
-		return members, skipped
+		return alternativesOf(t)
 	}
 	used := map[string]bool{unknownExtensionsKey: true}
 	unnamedSeen := false
@@ -219,10 +231,7 @@ func membersOf(t *Type) (members []member, skipped int) {
 				continue
 			}
 			unnamedSeen = true
-			baseName = c.Type.ReferenceName
-			if baseName == "" {
-				baseName = "value"
-			}
+			baseName = unnamedBaseName(c)
 		}
 		m := member{
 			name: c.Name, key: uniqueName(goName(baseName), used), typ: c.Type,
@@ -230,14 +239,41 @@ func membersOf(t *Type) (members []member, skipped int) {
 			hasDefault: c.DefaultValue != nil, defaultValue: c.DefaultValue,
 		}
 		if c.Name != "" {
-			m.decodedKind, m.decodedType = decodedOf(c.Type)
-			if m.decodedKind != decodedNone {
-				m.decodedKey = uniqueName(m.key+"Decoded", used)
-			}
+			m.noteDecoded(used)
 		}
 		members = append(members, m)
 	}
 	return members, skipped
+}
+
+// noteDecoded gives the member one more field, if its value has a type found when decoding.
+func (m *member) noteDecoded(used map[string]bool) {
+	m.decodedKind, m.decodedType = decodedOf(m.typ)
+	if m.decodedKind != decodedNone {
+		m.decodedKey = uniqueName(m.key+"Decoded", used)
+	}
+}
+
+// alternativesOf gives the alternatives of a CHOICE with the names of their fields; skipped
+// counts those without a name.
+func alternativesOf(t *Type) (members []member, skipped int) {
+	used := map[string]bool{unknownAlternativeKey: true}
+	for _, c := range t.Components {
+		if c.Name == "" {
+			skipped++
+			continue
+		}
+		members = append(members, member{name: c.Name, key: uniqueName(goName(c.Name), used), typ: c.Type})
+	}
+	return members, skipped
+}
+
+// unnamedBaseName gives the name a component without one takes: that of its type.
+func unnamedBaseName(c *Component) string {
+	if c.Type.ReferenceName != "" {
+		return c.Type.ReferenceName
+	}
+	return "value"
 }
 
 // decodedOf: a component whose value has a type found when decoding gets one more field, with the

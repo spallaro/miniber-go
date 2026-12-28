@@ -179,63 +179,11 @@ func (r *jsonReader) read(depth int) *jsonValue {
 	c := r.json[r.pos]
 	switch c {
 	case '{':
-		value.kind = jsonObject
-		r.pos++
-		r.skipWhiteSpace()
-		if r.at('}') {
-			r.pos++
-			return value
-		}
-		names := map[string]bool{}
-		for {
-			r.skipWhiteSpace()
-			if !r.at('"') {
-				panic(jsonError("a member name expected", r.pos))
-			}
-			namePosition := r.pos
-			name := r.readString()
-			if names[name] {
-				panic(jsonError(fmt.Sprintf(`member "%s" is repeated`, unquoted(name)), namePosition))
-			}
-			names[name] = true
-			r.skipWhiteSpace()
-			if !r.at(':') {
-				panic(jsonError(`":" expected`, r.pos))
-			}
-			r.pos++
-			value.members = append(value.members, jsonMember{name, r.read(depth + 1)})
-			r.skipWhiteSpace()
-			if r.at(',') {
-				r.pos++
-				continue
-			}
-			if r.at('}') {
-				r.pos++
-				return value
-			}
-			panic(jsonError(`"," or "}" expected`, r.pos))
-		}
+		r.readObject(value, depth)
+		return value
 	case '[':
-		value.kind = jsonArray
-		r.pos++
-		r.skipWhiteSpace()
-		if r.at(']') {
-			r.pos++
-			return value
-		}
-		for {
-			value.items = append(value.items, r.read(depth+1))
-			r.skipWhiteSpace()
-			if r.at(',') {
-				r.pos++
-				continue
-			}
-			if r.at(']') {
-				r.pos++
-				return value
-			}
-			panic(jsonError(`"," or "]" expected`, r.pos))
-		}
+		r.readArray(value, depth)
+		return value
 	case '"':
 		value.kind = jsonString
 		value.text = r.readString()
@@ -257,6 +205,75 @@ func (r *jsonReader) read(depth int) *jsonValue {
 	return value
 }
 
+// readObject reads an object, from its "{", into a value.
+func (r *jsonReader) readObject(value *jsonValue, depth int) {
+	value.kind = jsonObject
+	r.pos++
+	r.skipWhiteSpace()
+	if r.at('}') {
+		r.pos++
+		return
+	}
+	names := map[string]bool{}
+	for {
+		r.readMember(value, names, depth)
+		r.skipWhiteSpace()
+		if r.at(',') {
+			r.pos++
+			continue
+		}
+		if r.at('}') {
+			r.pos++
+			return
+		}
+		panic(jsonError(`"," or "}" expected`, r.pos))
+	}
+}
+
+// readMember reads a member of an object, its name and its value; names are those read so far.
+func (r *jsonReader) readMember(value *jsonValue, names map[string]bool, depth int) {
+	r.skipWhiteSpace()
+	if !r.at('"') {
+		panic(jsonError("a member name expected", r.pos))
+	}
+	namePosition := r.pos
+	name := r.readString()
+	if names[name] {
+		panic(jsonError(fmt.Sprintf(`member "%s" is repeated`, unquoted(name)), namePosition))
+	}
+	names[name] = true
+	r.skipWhiteSpace()
+	if !r.at(':') {
+		panic(jsonError(`":" expected`, r.pos))
+	}
+	r.pos++
+	value.members = append(value.members, jsonMember{name, r.read(depth + 1)})
+}
+
+// readArray reads an array, from its "[", into a value.
+func (r *jsonReader) readArray(value *jsonValue, depth int) {
+	value.kind = jsonArray
+	r.pos++
+	r.skipWhiteSpace()
+	if r.at(']') {
+		r.pos++
+		return
+	}
+	for {
+		value.items = append(value.items, r.read(depth+1))
+		r.skipWhiteSpace()
+		if r.at(',') {
+			r.pos++
+			continue
+		}
+		if r.at(']') {
+			r.pos++
+			return
+		}
+		panic(jsonError(`"," or "]" expected`, r.pos))
+	}
+}
+
 func (r *jsonReader) word(word string) bool {
 	if !unitsStartWith(r.json, r.pos, word) {
 		return false
@@ -272,36 +289,40 @@ func (r *jsonReader) readNumber() string {
 		r.pos++
 	}
 	digits := r.pos
-	for r.isDigit() {
-		r.pos++
-	}
+	r.skipDigits()
 	if r.pos == digits || (r.json[digits] == '0' && r.pos-digits > 1) {
 		panic(jsonError(invalidNumber, start))
 	}
 	if r.at('.') {
 		r.pos++
-		fraction := r.pos
-		for r.isDigit() {
-			r.pos++
-		}
-		if r.pos == fraction {
+		if !r.skipDigits() {
 			panic(jsonError(invalidNumber, start))
 		}
 	}
 	if r.at('e') || r.at('E') {
-		r.pos++
-		if r.at('+') || r.at('-') {
-			r.pos++
-		}
-		exponent := r.pos
-		for r.isDigit() {
-			r.pos++
-		}
-		if r.pos == exponent {
-			panic(jsonError(invalidNumber, start))
-		}
+		r.skipExponent(start)
 	}
 	return stringOfUnits(r.json[start:r.pos])
+}
+
+// skipDigits passes over digits, and says whether there was one.
+func (r *jsonReader) skipDigits() bool {
+	first := r.pos
+	for r.isDigit() {
+		r.pos++
+	}
+	return r.pos > first
+}
+
+// skipExponent passes over the exponent of the number that starts at start, from its letter.
+func (r *jsonReader) skipExponent(start int) {
+	r.pos++
+	if r.at('+') || r.at('-') {
+		r.pos++
+	}
+	if !r.skipDigits() {
+		panic(jsonError(invalidNumber, start))
+	}
 }
 
 func (r *jsonReader) readString() string {
@@ -327,35 +348,39 @@ func (r *jsonReader) readString() string {
 		if r.pos >= len(r.json) {
 			panic(jsonError("string not closed", start))
 		}
-		escape := r.json[r.pos]
-		r.pos++
-		switch escape {
-		case '"', '\\', '/':
-			text = append(text, escape)
-		case 'b':
-			text = append(text, '\b')
-		case 'f':
-			text = append(text, '\f')
-		case 'n':
-			text = append(text, '\n')
-		case 'r':
-			text = append(text, '\r')
-		case 't':
-			text = append(text, '\t')
-		case 'u':
-			unit, ok := 0, false
-			if r.pos+4 <= len(r.json) {
-				unit, ok = tryNumber(asciiOfUnits(r.json[r.pos:r.pos+4]), 16)
-			}
-			if !ok {
-				panic(jsonError(`invalid \u escape`, r.pos-2))
-			}
-			text = append(text, uint16(unit))
-			r.pos += 4
-		default:
-			panic(jsonError("invalid escape", r.pos-2))
-		}
+		text = append(text, r.readEscape())
 	}
+}
+
+// readEscape reads what follows the backslash of an escape, and gives the unit it stands for.
+func (r *jsonReader) readEscape() uint16 {
+	escape := r.json[r.pos]
+	r.pos++
+	switch escape {
+	case '"', '\\', '/':
+		return escape
+	case 'b':
+		return '\b'
+	case 'f':
+		return '\f'
+	case 'n':
+		return '\n'
+	case 'r':
+		return '\r'
+	case 't':
+		return '\t'
+	case 'u':
+		unit, ok := 0, false
+		if r.pos+4 <= len(r.json) {
+			unit, ok = tryNumber(asciiOfUnits(r.json[r.pos:r.pos+4]), 16)
+		}
+		if !ok {
+			panic(jsonError(`invalid \u escape`, r.pos-2))
+		}
+		r.pos += 4
+		return uint16(unit)
+	}
+	panic(jsonError("invalid escape", r.pos-2))
 }
 
 // asciiOfUnits gives units as a text of one byte each; a unit that is not ASCII is "?".
@@ -558,19 +583,7 @@ func berOf(node *Node) string {
 func writeJSON(w *jsonWriter, e *Element) {
 	switch e.Kind() {
 	case KindSequence, KindSet:
-		w.open("{")
-		first := true
-		for _, field := range e.fields {
-			if field.isDefault {
-				continue
-			}
-			w.next(first)
-			first = false
-			w.name(field.name)
-			writeJSON(w, field)
-		}
-		w.close("}", first)
-		return
+		w.fields(e)
 	case KindSequenceOf, KindSetOf:
 		w.open("[")
 		for i, item := range e.items {
@@ -578,17 +591,14 @@ func writeJSON(w *jsonWriter, e *Element) {
 			writeJSON(w, item)
 		}
 		w.close("]", len(e.items) == 0)
-		return
 	case KindBoolean:
 		if read(e.Boolean()) {
 			w.raw("true")
 		} else {
 			w.raw("false")
 		}
-		return
 	case KindInteger:
 		w.raw(read(e.integerText()))
-		return
 	case KindEnumerated:
 		// The name of the item; an item of a later version has none: its number.
 		if e.namedValue != "" {
@@ -596,47 +606,73 @@ func writeJSON(w *jsonWriter, e *Element) {
 		} else {
 			w.raw(read(e.integerText()))
 		}
-		return
 	case KindNull:
 		w.raw("null")
-		return
 	case KindReal:
-		number := read(e.Real())
-		switch {
-		case math.IsNaN(number):
-			w.string("NaN")
-		case math.IsInf(number, 1):
-			w.string("INF")
-		case math.IsInf(number, -1):
-			w.string("-INF")
-		case number == 0 && math.Signbit(number):
-			w.string("-0")
-		default:
-			w.raw(realText(number))
-		}
-		return
+		w.real(read(e.Real()))
 	case KindBitString:
-		bits := read(e.Bits())
-		if size, fixed := fixedBitSize(e.typ); fixed && size == bits.Len() {
-			w.string(compactHex(bits.Bytes))
-		} else {
-			w.open("{")
-			w.next(true)
-			w.name("value")
-			w.string(compactHex(bits.Bytes))
-			w.next(false)
-			w.name("length")
-			w.raw(strconv.Itoa(bits.Len()))
-			w.close("}", false)
-		}
-		return
+		w.bits(e)
 	case KindObjectIdentifier, KindRelativeOID:
 		w.string(read(e.ObjectIdentifier()))
-		return
 	case KindCharacterString, KindTime:
 		w.string(read(e.Text()))
+	default:
+		w.other(e)
+	}
+}
+
+// fields writes a SEQUENCE or SET: an object with a member for each component.
+func (w *jsonWriter) fields(e *Element) {
+	w.open("{")
+	first := true
+	for _, field := range e.fields {
+		if field.isDefault {
+			continue
+		}
+		w.next(first)
+		first = false
+		w.name(field.name)
+		writeJSON(w, field)
+	}
+	w.close("}", first)
+}
+
+// real writes a REAL: a number, or a string for the special values.
+func (w *jsonWriter) real(number float64) {
+	switch {
+	case math.IsNaN(number):
+		w.string("NaN")
+	case math.IsInf(number, 1):
+		w.string("INF")
+	case math.IsInf(number, -1):
+		w.string("-INF")
+	case number == 0 && math.Signbit(number):
+		w.string("-0")
+	default:
+		w.raw(realText(number))
+	}
+}
+
+// bits writes a BIT STRING: hexadecimal digits when its size is fixed, or else an object with
+// the digits and the number of bits.
+func (w *jsonWriter) bits(e *Element) {
+	bits := read(e.Bits())
+	if size, fixed := fixedBitSize(e.typ); fixed && size == bits.Len() {
+		w.string(compactHex(bits.Bytes))
 		return
 	}
+	w.open("{")
+	w.next(true)
+	w.name("value")
+	w.string(compactHex(bits.Bytes))
+	w.next(false)
+	w.name("length")
+	w.raw(strconv.Itoa(bits.Len()))
+	w.close("}", false)
+}
+
+// other writes a CHOICE, an OCTET STRING, an ANY or an open type.
+func (w *jsonWriter) other(e *Element) {
 	kind := e.Kind()
 	switch {
 	case kind == KindChoice && e.hasChoice && e.chosen != nil:
@@ -774,104 +810,26 @@ func (j *jsonToValues) read(json *jsonValue, position *Type, path string) any {
 	case KindSequence, KindSet:
 		return j.fields(json, t, path)
 	case KindSequenceOf, KindSetOf:
-		if json.kind != jsonArray {
-			panic(jsonExpected(path, "an array", json))
-		}
-		items := make([]any, len(json.items))
-		for i, item := range json.items {
-			items[i] = j.read(item, t.ElementType, fmt.Sprintf("%s[%d]", path, i))
-		}
-		return items
+		return j.items(json, t.ElementType, path)
 	case KindChoice:
-		if json.kind != jsonObject || len(json.members) != 1 {
-			panic(jsonExpected(path, "an object with one member, the alternative,", json))
-		}
-		member := json.members[0]
-		alternative := componentNamed(t, member.name)
-		if alternative == nil {
-			panic(&ParseError{msg: fmt.Sprintf("%s: %s is not an alternative of %v (position %d).",
-				path, forMessage([]byte(member.name)), t, member.value.position)})
-		}
-		return &Choice{alternative.Name, j.read(member.value, alternative.Type, path+"."+alternative.Name)}
+		return j.choice(json, t, path)
 	case KindBoolean:
-		if json.kind == jsonTrue {
-			return true
-		}
-		if json.kind == jsonFalse {
-			return false
-		}
-		panic(jsonExpected(path, "true or false", json))
+		return jsonBoolean(json, path)
 	case KindInteger:
 		return jsonInteger(json, path)
 	case KindEnumerated:
-		// The name of an item; a number for an item of a later version.
-		if json.kind == jsonString {
-			return json.text
-		}
-		if json.kind == jsonNumber {
-			return jsonInteger(json, path)
-		}
-		panic(jsonExpected(path, "the name of an item", json))
+		return jsonEnumerated(json, path)
 	case KindNull:
 		if json.kind != jsonNull {
 			panic(jsonExpected(path, "null", json))
 		}
 		return nil
 	case KindReal:
-		if json.kind == jsonNumber {
-			value, _ := strconv.ParseFloat(json.text, 64) // out of range is an infinity, as elsewhere
-			return value
-		}
-		if json.kind == jsonString {
-			switch json.text {
-			case "INF":
-				return math.Inf(1)
-			case "-INF":
-				return math.Inf(-1)
-			case "NaN", "NAN":
-				return math.NaN()
-			case "-0":
-				return math.Copysign(0, -1)
-			}
-		}
-		panic(jsonExpected(path, `a number, "INF", "-INF", "NaN" or "-0"`, json))
+		return jsonReal(json, path)
 	case KindBitString:
-		if json.kind == jsonString {
-			// The size is fixed by a constraint; without one, every digit counts.
-			octets := jsonBytes(json.text, path, json)
-			size, fixed := fixedBitSize(position)
-			if !fixed {
-				size = len(octets) * 8
-			}
-			return jsonBits(octets, size, path, json)
-		}
-		var value, length *jsonValue
-		if json.kind == jsonObject {
-			value, length = json.member("value"), json.member("length")
-		}
-		bitLength := -1
-		if length != nil && length.kind == jsonNumber && len(length.text) <= 10 && allDigits([]byte(length.text)) {
-			if number, err := strconv.ParseInt(length.text, 10, 64); err == nil && number <= math.MaxInt32 {
-				bitLength = int(number)
-			}
-		}
-		if value == nil || value.kind != jsonString || bitLength < 0 || len(json.members) != 2 {
-			panic(jsonExpected(path, `hexadecimal digits, or an object with "value" and "length",`, json))
-		}
-		return jsonBits(jsonBytes(value.text, path, value), bitLength, path, json)
+		return jsonBitString(json, position, path)
 	case KindOctetString:
-		if inside := plainContained(position); j.containedLevels < maxContainedDepth && inside != nil &&
-			(json.kind != jsonString || jsonIsString(inside)) {
-			// OCTET STRING (CONTAINING Type): the value in it. A type can be the contents of itself:
-			// after the levels decoding reads, the value is the octets.
-			j.containedLevels++
-			defer func() { j.containedLevels-- }()
-			return derFromText(nodeFromText(j.schema, inside, j.read(json, inside, path), path, "JSON"), "JSON")
-		}
-		if json.kind != jsonString {
-			panic(jsonExpected(path, "hexadecimal digits", json))
-		}
-		return jsonBytes(json.text, path, json)
+		return j.octets(json, position, path)
 	case KindObjectIdentifier, KindRelativeOID, KindCharacterString, KindTime:
 		if json.kind != jsonString {
 			panic(jsonExpected(path, "a string", json))
@@ -885,6 +843,131 @@ func (j *jsonToValues) read(json *jsonValue, position *Type, path string) any {
 	return jsonBytes(json.text, path, json)
 }
 
+// items reads the items of a SEQUENCE OF or SET OF, from an array.
+func (j *jsonToValues) items(json *jsonValue, itemType *Type, path string) []any {
+	if json.kind != jsonArray {
+		panic(jsonExpected(path, "an array", json))
+	}
+	items := make([]any, len(json.items))
+	for i, item := range json.items {
+		items[i] = j.read(item, itemType, fmt.Sprintf("%s[%d]", path, i))
+	}
+	return items
+}
+
+// choice reads a CHOICE, from an object whose one member is the alternative.
+func (j *jsonToValues) choice(json *jsonValue, t *Type, path string) *Choice {
+	if json.kind != jsonObject || len(json.members) != 1 {
+		panic(jsonExpected(path, "an object with one member, the alternative,", json))
+	}
+	member := json.members[0]
+	alternative := componentNamed(t, member.name)
+	if alternative == nil {
+		panic(&ParseError{msg: fmt.Sprintf("%s: %s is not an alternative of %v (position %d).",
+			path, forMessage([]byte(member.name)), t, member.value.position)})
+	}
+	return &Choice{alternative.Name, j.read(member.value, alternative.Type, path+"."+alternative.Name)}
+}
+
+// jsonBoolean reads a BOOLEAN: true or false.
+func jsonBoolean(json *jsonValue, path string) bool {
+	if json.kind == jsonTrue {
+		return true
+	}
+	if json.kind == jsonFalse {
+		return false
+	}
+	panic(jsonExpected(path, "true or false", json))
+}
+
+// jsonEnumerated reads an ENUMERATED: the name of an item; a number for an item of a later
+// version.
+func jsonEnumerated(json *jsonValue, path string) any {
+	if json.kind == jsonString {
+		return json.text
+	}
+	if json.kind == jsonNumber {
+		return jsonInteger(json, path)
+	}
+	panic(jsonExpected(path, "the name of an item", json))
+}
+
+// jsonReal reads a REAL: a number, or a string for the special values.
+func jsonReal(json *jsonValue, path string) float64 {
+	if json.kind == jsonNumber {
+		value, _ := strconv.ParseFloat(json.text, 64) // out of range is an infinity, as elsewhere
+		return value
+	}
+	if json.kind == jsonString {
+		switch json.text {
+		case "INF":
+			return math.Inf(1)
+		case "-INF":
+			return math.Inf(-1)
+		case "NaN", "NAN":
+			return math.NaN()
+		case "-0":
+			return math.Copysign(0, -1)
+		}
+	}
+	panic(jsonExpected(path, `a number, "INF", "-INF", "NaN" or "-0"`, json))
+}
+
+// jsonBitString reads a BIT STRING: hexadecimal digits, or an object with the digits and the
+// number of bits.
+func jsonBitString(json *jsonValue, position *Type, path string) BitString {
+	if json.kind == jsonString {
+		// The size is fixed by a constraint; without one, every digit counts.
+		octets := jsonBytes(json.text, path, json)
+		size, fixed := fixedBitSize(position)
+		if !fixed {
+			size = len(octets) * 8
+		}
+		return jsonBits(octets, size, path, json)
+	}
+	var value, length *jsonValue
+	if json.kind == jsonObject {
+		value, length = json.member("value"), json.member("length")
+	}
+	bitLength := jsonBitLength(length)
+	if value == nil || value.kind != jsonString || bitLength < 0 || len(json.members) != 2 {
+		panic(jsonExpected(path, `hexadecimal digits, or an object with "value" and "length",`, json))
+	}
+	return jsonBits(jsonBytes(value.text, path, value), bitLength, path, json)
+}
+
+// jsonBitLength gives the number of bits the "length" member says; -1 if it is not one.
+func jsonBitLength(length *jsonValue) int {
+	if length != nil && length.kind == jsonNumber && len(length.text) <= 10 && allDigits([]byte(length.text)) {
+		if number, err := strconv.ParseInt(length.text, 10, 64); err == nil && number <= math.MaxInt32 {
+			return int(number)
+		}
+	}
+	return -1
+}
+
+// octets reads an OCTET STRING: hexadecimal digits, or the value its contents constraint says.
+func (j *jsonToValues) octets(json *jsonValue, position *Type, path string) []byte {
+	if inside := plainContained(position); j.containedLevels < maxContainedDepth && inside != nil &&
+		(json.kind != jsonString || jsonIsString(inside)) {
+		// OCTET STRING (CONTAINING Type): the value in it. A type can be the contents of itself:
+		// after the levels decoding reads, the value is the octets.
+		j.containedLevels++
+		defer func() { j.containedLevels-- }()
+		return derFromText(nodeFromText(j.schema, inside, j.read(json, inside, path), path, "JSON"), "JSON")
+	}
+	if json.kind != jsonString {
+		panic(jsonExpected(path, "hexadecimal digits", json))
+	}
+	return jsonBytes(json.text, path, json)
+}
+
+// jsonLater is a component whose type is said by another component: it is read after the others.
+type jsonLater struct {
+	component *Component
+	value     *jsonValue
+}
+
 func (j *jsonToValues) fields(json *jsonValue, t *Type, path string) map[string]any {
 	if json.kind != jsonObject {
 		panic(jsonExpected(path, "an object", json))
@@ -892,11 +975,7 @@ func (j *jsonToValues) fields(json *jsonValue, t *Type, path string) map[string]
 	fields := map[string]any{}
 	j.reading = append(j.reading, buildFrame{t, fields})
 	defer func() { j.reading = j.reading[:len(j.reading)-1] }()
-	type later struct {
-		component *Component
-		value     *jsonValue
-	}
-	var fromTable []later
+	var fromTable []jsonLater
 	for _, member := range json.members {
 		component := componentNamed(t, member.name)
 		if component == nil {
@@ -909,30 +988,35 @@ func (j *jsonToValues) fields(json *jsonValue, t *Type, path string) map[string]
 		}
 		if open, _ := tableOfComponent(component.Type); open != nil {
 			// Its type is said by another component: read after the others.
-			fromTable = append(fromTable, later{component, member.value})
+			fromTable = append(fromTable, jsonLater{component, member.value})
 			continue
 		}
 		fields[component.Name] = j.read(member.value, component.Type, path+"."+component.Name)
 	}
 	for _, one := range fromTable {
-		open, shape := tableOfComponent(one.component.Type)
-		found, _ := typeFromTable(open, func(reference *atReference) identified { return identifyIn(j.reading, reference) })
-		memberPath := path + "." + one.component.Name
-		if shape == tableItems && found != nil && one.value.kind == jsonArray {
-			elementType := one.component.Type.Resolve().ElementType
-			items := make([]any, len(one.value.items))
-			for i, item := range one.value.items {
-				items[i] = j.ofFound(item, found, elementType, fmt.Sprintf("%s[%d]", memberPath, i), false)
-			}
-			fields[one.component.Name] = items
-		} else {
-			if shape == tableItems {
-				found = nil
-			}
-			fields[one.component.Name] = j.ofFound(one.value, found, one.component.Type, memberPath, shape == tableContents)
-		}
+		j.fromTable(fields, one, path)
 	}
 	return fields
+}
+
+// fromTable reads a component whose type is found in an object set, by the components read.
+func (j *jsonToValues) fromTable(fields map[string]any, one jsonLater, path string) {
+	open, shape := tableOfComponent(one.component.Type)
+	found, _ := typeFromTable(open, func(reference *atReference) identified { return identifyIn(j.reading, reference) })
+	memberPath := path + "." + one.component.Name
+	if shape == tableItems && found != nil && one.value.kind == jsonArray {
+		elementType := one.component.Type.Resolve().ElementType
+		items := make([]any, len(one.value.items))
+		for i, item := range one.value.items {
+			items[i] = j.ofFound(item, found, elementType, fmt.Sprintf("%s[%d]", memberPath, i), false)
+		}
+		fields[one.component.Name] = items
+		return
+	}
+	if shape == tableItems {
+		found = nil
+	}
+	fields[one.component.Name] = j.ofFound(one.value, found, one.component.Type, memberPath, shape == tableContents)
 }
 
 // ofFound reads a value whose type was found in an object set, with that type. Without one, or

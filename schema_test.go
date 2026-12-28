@@ -3,11 +3,13 @@ package miniber
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"math/big"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -724,38 +726,45 @@ func FuzzSchemaDecode(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte, which uint8) {
 		one := types[int(which)%len(types)]
 		for _, options := range []DecodeOptions{0, RequireDER | CheckConstraints} {
-			element, err := SchemaDecoder{Schema: demo, Options: options}.Decode(data, one)
-			if err != nil {
-				if !isParseError(err) {
-					t.Fatalf("%s: an error of another kind: %T %v", one.Name, err, err)
-				}
-				continue
-			}
-			_ = element.String()
-			// What can't be written of the element is in the data.
-			if _, err := demo.ToJSON(element, false); err != nil && !isParseError(err) {
-				t.Fatalf("%s: as JSON, an error of another kind: %T %v", one.Name, err, err)
-			}
-			if _, err := demo.ToXML(element, false); err != nil && !isParseError(err) {
-				t.Fatalf("%s: as XML, an error of another kind: %T %v", one.Name, err, err)
-			}
-			encoded, err := demo.EncodeElement(element, DER)
-			if err != nil {
-				if !isParseError(err) {
-					t.Fatalf("%s: encoding, an error of another kind: %T %v", one.Name, err, err)
-				}
-				continue
-			}
-			// What is written is read again, and written the same.
-			again, err := SchemaDecoder{Schema: demo}.Decode(encoded, one)
-			if err != nil {
-				t.Fatalf("%s: written %X, which is not read: %v", one.Name, encoded, err)
-			}
-			if twice, err := demo.EncodeElement(again, DER); err != nil || !bytes.Equal(twice, encoded) {
-				t.Fatalf("%s: %X written again is %X (%v)", one.Name, encoded, twice, err)
-			}
+			fuzzSchemaDecodeWith(t, demo, one, data, options)
 		}
 	})
+}
+
+// fuzzSchemaDecodeWith decodes the data as the type with the options, and writes and reads again
+// the element found.
+func fuzzSchemaDecodeWith(t *testing.T, demo *Schema, one *Type, data []byte, options DecodeOptions) {
+	t.Helper()
+	element, err := SchemaDecoder{Schema: demo, Options: options}.Decode(data, one)
+	if err != nil {
+		if !isParseError(err) {
+			t.Fatalf("%s: an error of another kind: %T %v", one.Name, err, err)
+		}
+		return
+	}
+	_ = element.String()
+	// What can't be written of the element is in the data.
+	if _, err := demo.ToJSON(element, false); err != nil && !isParseError(err) {
+		t.Fatalf("%s: as JSON, an error of another kind: %T %v", one.Name, err, err)
+	}
+	if _, err := demo.ToXML(element, false); err != nil && !isParseError(err) {
+		t.Fatalf("%s: as XML, an error of another kind: %T %v", one.Name, err, err)
+	}
+	encoded, err := demo.EncodeElement(element, DER)
+	if err != nil {
+		if !isParseError(err) {
+			t.Fatalf("%s: encoding, an error of another kind: %T %v", one.Name, err, err)
+		}
+		return
+	}
+	// What is written is read again, and written the same.
+	again, err := SchemaDecoder{Schema: demo}.Decode(encoded, one)
+	if err != nil {
+		t.Fatalf("%s: written %X, which is not read: %v", one.Name, encoded, err)
+	}
+	if twice, err := demo.EncodeElement(again, DER); err != nil || !bytes.Equal(twice, encoded) {
+		t.Fatalf("%s: %X written again is %X (%v)", one.Name, encoded, twice, err)
+	}
 }
 
 func TestRealIsEncodedFromIntegers(t *testing.T) {
@@ -886,6 +895,499 @@ func TestSchemaDecoderNeedsTheSchemaAndTheType(t *testing.T) {
 		var value *ValueError
 		if element != nil || !errors.As(err, &value) || err.Error() != "The schema and the type must be given." {
 			t.Errorf("%s: got %v, %v", name, element, err)
+		}
+	}
+}
+
+const (
+	moduleB       = "B DEFINITIONS ::= BEGIN U ::= INTEGER END"
+	typeU         = "type U ::= INTEGER | Integer universal=Integer"
+	noDiagnostics = "diagnostics: 0"
+)
+
+// resolverCases are modules that take the resolver where the shared vectors don't, each with
+// what the reading must give: the error, or the diagnostics and what the modules hold.
+var resolverCases = []struct {
+	name    string
+	modules []string
+	want    []string
+}{
+	{"qualified", []string{
+		"A DEFINITIONS ::= BEGIN T ::= B.U V ::= C.W END",
+		moduleB}, []string{
+		"diagnostics: 1",
+		"Module C is not given: C.W can't be resolved. (module A, line 1, column 41)",
+		"type T ::= B.U | Reference reference=B.U target=U",
+		"type V ::= C.W | Reference reference=C.W target=none",
+		typeU,
+	}},
+	{"qualified-missing", []string{
+		"A DEFINITIONS ::= BEGIN T ::= B.Nope END",
+		moduleB}, []string{
+		"error: Type Nope is not defined in module B. (module A, line 1, column 31)",
+	}},
+	{"imported-builtin", []string{
+		"A DEFINITIONS ::= BEGIN IMPORTS UTF8String, TYPE-IDENTIFIER FROM B; T ::= UTF8String X ::= SEQUENCE { a TYPE-IDENTIFIER } END",
+		moduleB}, []string{
+		noDiagnostics,
+		"type T ::= UTF8String | Reference reference=-.UTF8String target=UTF8String",
+		"type X ::= SEQUENCE { a TYPE-IDENTIFIER } | Sequence universal=Sequence",
+		typeU,
+	}},
+	{"imported-missing", []string{
+		"A DEFINITIONS ::= BEGIN IMPORTS Nope FROM B; T ::= Nope END",
+		moduleB}, []string{
+		"error: Type Nope is imported from B, but B doesn't define it. (module A, line 1, column 52)",
+	}},
+	{"components-of-kind", []string{"A DEFINITIONS ::= BEGIN T ::= SEQUENCE { COMPONENTS OF U } U ::= SET { a INTEGER } END"}, []string{
+		"error: COMPONENTS OF in a Sequence must refer to a Sequence. (module A, line 1, column 56)",
+	}},
+	{"components-of-unresolved", []string{"A DEFINITIONS ::= BEGIN T ::= SEQUENCE { b BOOLEAN, COMPONENTS OF C.U } END"}, []string{
+		"diagnostics: 2",
+		"Module C is not given: C.U can't be resolved. (module A, line 1, column 67)",
+		"COMPONENTS OF a type that can't be resolved: no components included. (module A, line 1, column 67)",
+		"type T ::= SEQUENCE { b BOOLEAN } | Sequence universal=Sequence",
+	}},
+	{"automatic-written-tag", []string{"A DEFINITIONS AUTOMATIC TAGS ::= BEGIN T ::= SEQUENCE { a [3] INTEGER, b BOOLEAN } END"}, []string{
+		noDiagnostics,
+		"type T ::= SEQUENCE { a [3] IMPLICIT INTEGER, b BOOLEAN } | Sequence universal=Sequence",
+	}},
+	{"named-number-missing-module", []string{"A DEFINITIONS ::= BEGIN IMPORTS v FROM C; T ::= INTEGER { a(v) } END"}, []string{
+		"diagnostics: 2",
+		"Module C is not given: types imported from it can't be resolved. (module A, line 1, column 40)",
+		"a: v comes from a module that is not given: numbered 0. (module A, line 1, column 49)",
+		"type T ::= INTEGER { a(0) } | Integer universal=Integer named=a(0)",
+	}},
+	{"named-number-not-integer", []string{"A DEFINITIONS ::= BEGIN b BOOLEAN ::= TRUE T ::= INTEGER { a(b) } END"}, []string{
+		"error: a: b is not an INTEGER value. (module A, line 1, column 50)",
+	}},
+	{"oid-values", []string{`A DEFINITIONS ::= BEGIN
+		base OBJECT IDENTIFIER ::= { iso 2 }
+		n INTEGER ::= 5
+		a OBJECT IDENTIFIER ::= { base n 7 }
+		b OBJECT IDENTIFIER ::= { 1 2 x(n) }
+		param{INTEGER:x} OBJECT IDENTIFIER ::= { 1 2 x }
+		num{INTEGER:x} INTEGER ::= x
+		f OBJECT IDENTIFIER ::= { param{3} 4 }
+		g OBJECT IDENTIFIER ::= { 1 2 num{3} }
+		h OBJECT IDENTIFIER ::= param{6}
+		r RELATIVE-OID ::= { 1 n }
+		w OBJECT IDENTIFIER ::= { iso member-body 840 }
+		END`}, []string{
+		noDiagnostics,
+		"value a OBJECT IDENTIFIER ::= { base n 7 } | Braces number=- oid=1.2.5.7 elements=3",
+		"value b OBJECT IDENTIFIER ::= { 1 2 x } | Braces number=- oid=1.2.5 elements=3",
+		"value base OBJECT IDENTIFIER ::= { iso 2 } | Braces number=- oid=1.2 elements=2",
+		"value f OBJECT IDENTIFIER ::= { param { 3 } 4 } | Braces number=- oid=1.2.3.4 elements=3",
+		"value g OBJECT IDENTIFIER ::= { 1 2 num { 3 } } | Braces number=- oid=1.2.3 elements=4",
+		"value h OBJECT IDENTIFIER ::= param | Identifier number=- oid=1.2.6 elements=0",
+		"value n INTEGER ::= 5 | Integer number=5 oid=- elements=0",
+		"value r RELATIVE-OID ::= { 1 n } | Braces number=- oid=1.5 elements=2",
+		"value w OBJECT IDENTIFIER ::= { iso member-body 840 } | Braces number=- oid=1.2.840 elements=3",
+	}},
+	{"oid-unknown", []string{"A DEFINITIONS ::= BEGIN c OBJECT IDENTIFIER ::= { 1 2 foo } END"}, []string{
+		"error: Unknown OBJECT IDENTIFIER component foo. (module A, line 1, column 55)",
+	}},
+	{"oid-short", []string{"A DEFINITIONS ::= BEGIN c OBJECT IDENTIFIER ::= { 1 } END"}, []string{
+		"error: An OBJECT IDENTIFIER needs at least two components. (module A, line 1, column 49)",
+	}},
+	{"oid-invalid", []string{`A DEFINITIONS ::= BEGIN c OBJECT IDENTIFIER ::= { 1 "x" } END`}, []string{
+		`error: Invalid OBJECT IDENTIFIER component "x". (module A, line 1, column 53)`,
+	}},
+	{"oid-not-number", []string{"A DEFINITIONS ::= BEGIN b BOOLEAN ::= TRUE c OBJECT IDENTIFIER ::= { 1 2 x(b) } END"}, []string{
+		"error: b is not an INTEGER value. (module A, line 1, column 74)",
+	}},
+	{"oid-missing-module", []string{"A DEFINITIONS ::= BEGIN IMPORTS imp FROM C; c OBJECT IDENTIFIER ::= { 1 2 imp } END"}, []string{
+		"diagnostics: 1",
+		"Module C is not given: types imported from it can't be resolved. (module A, line 1, column 42)",
+		"value c OBJECT IDENTIFIER ::= { 1 2 imp } | Braces number=- oid=- elements=3",
+	}},
+	{"oid-instance-not-number", []string{`A DEFINITIONS ::= BEGIN
+		flag{INTEGER:x} BOOLEAN ::= TRUE
+		c OBJECT IDENTIFIER ::= { 1 2 flag{3} } END`}, []string{
+		"error: flag{...} is not an INTEGER value. (module A, line 3, column 33)",
+	}},
+	{"oid-instance-undefined", []string{`A DEFINITIONS ::= BEGIN
+		param{INTEGER:x} OBJECT IDENTIFIER ::= { 1 2 nope{x} }
+		c OBJECT IDENTIFIER ::= param{3} END`}, []string{
+		"error: Unknown OBJECT IDENTIFIER component nope. (module A, line 2, column 48)",
+	}},
+	{"object-sets", []string{`A DEFINITIONS ::= BEGIN
+		ATTR ::= CLASS { &id OBJECT IDENTIFIER UNIQUE, &Type OPTIONAL, &other ATTR OPTIONAL, &Others ATTR OPTIONAL }
+		a1 ATTR ::= { &id { 1 2 1 }, &Type INTEGER }
+		a2 ATTR ::= { &id { 1 2 2 }, &other a1, &Others Some }
+		a3 ATTR ::= { &id { 1 2 3 }, &other nope, &Others Nope }
+		Some ATTR ::= { a1 }
+		All ATTR ::= { ALL EXCEPT a1 }
+		Fields ATTR ::= { a2.&other | a2.&Others | a2.&id | missing{1} }
+		made{INTEGER:x} ATTR ::= { &id { 1 3 x } }
+		Made{INTEGER:x} ATTR ::= { { &id { 1 4 x } } }
+		gen{CLS, INTEGER:x} CLS ::= { &id { 1 5 x } }
+		Uses ATTR ::= { made{1} | made{1} | Made{2} | gen{ATTR, 3} | gen{INTEGER, 4} | made{} }
+		END`}, []string{
+		"diagnostics: 6",
+		"nope, given for &other, is not available: the field is left empty. (module A, line 5, column 39)",
+		"Nope, given for &Others, is not available: the field is left empty. (module A, line 5, column 53)",
+		"a2.&id is not an object or an object set: left out of the object set Fields. (module A, line 8, column 46)",
+		"missing{...} is not available: left out of the object set Fields. (module A, line 8, column 55)",
+		"object a1 ATTR ::= { &id 1.2.1, &Type INTEGER }",
+		"object a2 ATTR ::= { &id 1.2.2, &other a1, &Others Some }",
+		"object a3 ATTR ::= { &id 1.2.3, &other nope, &Others Nope }",
+		"set All ATTR ::= { a2 | a3, ... } | objects=2 extensible=yes",
+		"set Fields ATTR ::= { a1 } | objects=1 extensible=no",
+		"set Some ATTR ::= { a1 } | objects=1 extensible=no",
+		"set Uses ATTR ::= { { &id 1.3.1 } | { &id 1.4.2 } | { &id 1.5.3 } } | objects=3 extensible=no",
+	}},
+	{"object-of-another-class", []string{`A DEFINITIONS ::= BEGIN
+		ATTR ::= CLASS { &id OBJECT IDENTIFIER UNIQUE }
+		OTHER ::= CLASS { &id OBJECT IDENTIFIER UNIQUE }
+		a1 ATTR ::= { &id { 1 2 1 } }
+		Set OTHER ::= { a1 }
+		END`}, []string{
+		"error: a1 is of class ATTR, not OTHER. (module A, line 5, column 19)",
+	}},
+	{"parameterized-values", []string{`A DEFINITIONS ::= BEGIN
+		Pair ::= SEQUENCE { a INTEGER, b INTEGER }
+		pair{INTEGER:x} Pair ::= { a x, b 2 }
+		Small{INTEGER:x} INTEGER ::= { 1 | x }
+		other{INTEGER:y} B.Pair ::= { a y, b 3 }
+		Other{INTEGER:y} B.Pair ::= { { a y, b 3 } }
+		T ::= SEQUENCE { p Pair DEFAULT pair{1}, s Small{4}, o B.Pair DEFAULT other{2} }
+		END`, "B DEFINITIONS ::= BEGIN Pair ::= SEQUENCE { a INTEGER, b INTEGER } END"}, []string{
+		noDiagnostics,
+		"type Pair ::= SEQUENCE { a INTEGER, b INTEGER } | Sequence universal=Sequence",
+		"type T ::= SEQUENCE { p Pair DEFAULT pair, s Small, o B.Pair DEFAULT other } | Sequence universal=Sequence",
+		"type Pair ::= SEQUENCE { a INTEGER, b INTEGER } | Sequence universal=Sequence",
+	}},
+	{"parameterized-classes", []string{`A DEFINITIONS ::= BEGIN
+		BOX{T} ::= CLASS { &id OBJECT IDENTIFIER UNIQUE, &value T OPTIONAL }
+		ATTR ::= CLASS { &id OBJECT IDENTIFIER UNIQUE }
+		box BOX{INTEGER} ::= { &id { 1 2 1 }, &value 5 }
+		Boxes BOX{INTEGER} ::= { box }
+		bad BOX{} ::= { &id { 1 2 2 } }
+		Bads BOX{} ::= { bad }
+		broken ATTR ::= { &nope 1 }
+		Broken ATTR ::= { { &nope 1 } }
+		U ::= SEQUENCE { a BOX{}.&id, b BOX{INTEGER}.&id }
+		END`}, []string{
+		"diagnostics: 5",
+		`Information object bad is not supported (Expected a type, found "}". (module A, line 6, column 11)): skipped. (module A, line 6, column 17)`,
+		"Information object broken is not supported (Class ATTR has no field &nope. (module A, line 8, column 22)): skipped. (module A, line 8, column 19)",
+		`Information object set Bads is not supported (Expected a type, found "}". (module A, line 7, column 12)): skipped. (module A, line 7, column 3)`,
+		"Information object set Broken is not supported (Class ATTR has no field &nope. (module A, line 9, column 24)): skipped. (module A, line 9, column 3)",
+		"Information object class field BOX{...}.&id is not supported: its values are kept as plain nodes. (module A, line 10, column 22)",
+		"type U ::= SEQUENCE { a open type, b BOX{...}.&id } | Sequence universal=Sequence",
+		"object box BOX ::= { &id 1.2.1, &value 5 }",
+		"set Boxes BOX ::= { box } | objects=1 extensible=no",
+	}},
+	{"instance-of-type", []string{"A DEFINITIONS ::= BEGIN U ::= INTEGER T ::= INSTANCE OF U END"}, []string{
+		"error: INSTANCE OF needs an information object class: U is a type. (module A, line 1, column 45)",
+	}},
+	{"instance-of-missing", []string{"A DEFINITIONS ::= BEGIN IMPORTS CLS FROM C; T ::= INSTANCE OF CLS X ::= SEQUENCE { a CLS.&id, b BOX{INTEGER}.&id } END"}, []string{
+		"diagnostics: 4",
+		"Module C is not given: types imported from it can't be resolved. (module A, line 1, column 42)",
+		"INSTANCE OF CLS is not supported: its values are kept as plain nodes. (module A, line 1, column 51)",
+		"Information object class field BOX{...}.&id is not supported: its values are kept as plain nodes. (module A, line 1, column 97)",
+		"Information object class field CLS.&id is not supported: its values are kept as plain nodes. (module A, line 1, column 86)",
+		"type X ::= SEQUENCE { a open type, b open type } | Sequence universal=Sequence",
+	}},
+	{"table-not-supported", []string{`A DEFINITIONS ::= BEGIN
+		ATTR ::= CLASS { &id OBJECT IDENTIFIER UNIQUE, &Type }
+		T ::= SEQUENCE { type ATTR.&id({Nope{1}}) }
+		END`}, []string{
+		"diagnostics: 1",
+		"Nope{...} is not available: left out of the object set. (module A, line 3, column 35)",
+		"type T ::= SEQUENCE { type ATTR.&id } | Sequence universal=Sequence",
+	}},
+	{"oid-not-a-number", []string{"A DEFINITIONS ::= BEGIN b BOOLEAN ::= TRUE d OBJECT IDENTIFIER ::= { 1 2 b } END"}, []string{
+		"error: Unknown OBJECT IDENTIFIER component b. (module A, line 1, column 74)",
+	}},
+	{"parameterized-uses", []string{`A DEFINITIONS ::= BEGIN
+		ATTR ::= CLASS { &id OBJECT IDENTIFIER UNIQUE, &Type OPTIONAL }
+		a1 ATTR ::= { &id { 1 2 1 }, &Type INTEGER }
+		Gen{CLS} ::= SEQUENCE { a CLS.&id }
+		One{ATTR:obj} ::= SEQUENCE { id ATTR.&id ({ obj }) }
+		Odd{x} ::= SEQUENCE { a INTEGER }
+		Far{C.T:x} ::= SEQUENCE { a INTEGER }
+		T ::= SEQUENCE { g Gen{ATTR}, o One{a1}, b B.Box{INTEGER}, d Odd{1}, f Far{1}, n ATTR.&id({ { &nope 1 } }) }
+		END`, "B DEFINITIONS ::= BEGIN Box{T} ::= SEQUENCE { a T } END"}, []string{
+		"diagnostics: 2",
+		"type T ::= SEQUENCE { g Gen, o One, b B.Box, d open type, f Far, n ATTR.&id } | Sequence universal=Sequence",
+		"object a1 ATTR ::= { &id 1.2.1, &Type INTEGER }",
+	}},
+	{"constraints", []string{`A DEFINITIONS ::= BEGIN
+		N ::= INTEGER ("a".."z")
+		S ::= IA5String (1..5)
+		B ::= BOOLEAN (1..5)
+		W ::= SEQUENCE { a INTEGER } (WITH COMPONENTS { a ("a".."z") })
+		D ::= INTEGER (` + strings.Repeat("(", 300) + "1..2" + strings.Repeat(")", 300) + `)
+		END`}, []string{
+		noDiagnostics,
+		"type B ::= BOOLEAN | Boolean universal=Boolean constraint=(1..5)",
+		`type N ::= INTEGER | Integer universal=Integer constraint=("a".."z")`,
+		"type S ::= IA5String | Reference constraint=(1..5) reference=-.IA5String target=IA5String",
+		`type W ::= SEQUENCE { a INTEGER } | Sequence universal=Sequence constraint=(WITH COMPONENTS { a ("a".."z") })`,
+	}},
+}
+
+func TestResolverPaths(t *testing.T) {
+	for _, c := range resolverCases {
+		_, lines := schemaCase(func() ([]string, error) { return c.modules, nil })
+		text := strings.Join(lines, "\n")
+		for _, want := range c.want {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s: %q is not in\n%s", c.name, want, text)
+			}
+		}
+	}
+}
+
+// Constraints that say nothing of a value (bounds of another kind, more levels than are read)
+// let it through.
+func TestResolverPathsConstraints(t *testing.T) {
+	schema := mustSchema(t, resolverCases[len(resolverCases)-1].modules[0])
+	for _, c := range [][3]string{
+		{"N", "02 01 07", "7"}, {"S", "16 01 41", `"A"`}, {"B", "01 01 FF", "TRUE"},
+		{"W", "30 03 02 01 07", "a 7"}, {"D", "02 01 07", "7"},
+	} {
+		element, err := schema.Decode(octets(t, c[1]), c[0], CheckConstraints)
+		if err != nil || !strings.Contains(fmt.Sprint(element), c[2]) {
+			t.Errorf("%s: got %v (%v)", c[0], element, err)
+		}
+	}
+}
+
+const coverModule = `
+Cover DEFINITIONS IMPLICIT TAGS ::= BEGIN
+  N ::= INTEGER  B ::= BOOLEAN  O ::= OCTET STRING  T ::= UTCTime
+  C ::= CHOICE { a INTEGER, b BOOLEAN, ... }
+  Q ::= SEQUENCE { a INTEGER, ... }
+  D ::= SEQUENCE { n NULL DEFAULT NULL, a INTEGER }
+  ATTR ::= CLASS { &id OBJECT IDENTIFIER UNIQUE, &Type } WITH SYNTAX { TYPE &Type ID &id }
+  at-name ATTR ::= { TYPE UTF8String ID { 1 2 3 1 } }
+  at-age ATTR ::= { TYPE INTEGER (0..150) ID { 1 2 3 2 } }
+  Known ATTR ::= { at-name | at-age }
+  PLAIN ::= CLASS { &id OBJECT IDENTIFIER, &Type } WITH SYNTAX { TYPE &Type ID &id }
+  p-age PLAIN ::= { TYPE INTEGER ID { 1 2 3 2 } }
+  Plain PLAIN ::= { p-age }
+  ByUnique ::= SEQUENCE { type OBJECT IDENTIFIER, value ATTR.&Type({Known}{@type}) }
+  ByFlag ::= SEQUENCE { type BOOLEAN, value ATTR.&Type({Known}{@type}) }
+  NoKey ::= SEQUENCE { type OBJECT IDENTIFIER, value PLAIN.&Type({Plain}{@type}) }
+  Deep ::= SEQUENCE { head SEQUENCE { kind ATTR.&id({Known}) }, value ATTR.&Type({Known}{@head.kind}) }
+  Late ::= SEQUENCE { value [0] EXPLICIT ATTR.&Type({Known}{@head.kind}), head SEQUENCE { kind ATTR.&id({Known}) } }
+  Many ::= SEQUENCE { type ATTR.&id({Known}), values SET OF ATTR.&Type({Known}{@type}) }
+  Boxed ::= OCTET STRING (CONTAINING INTEGER)
+  ById ::= SEQUENCE { id INTEGER OPTIONAL, flag BOOLEAN OPTIONAL, v [0] EXPLICIT ANY DEFINED BY id, w [1] EXPLICIT ANY DEFINED BY flag }
+END`
+
+// coverFails checks an error by a part of its message.
+func coverFails(t *testing.T, what string, err error, message string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), message) {
+		t.Errorf("%s: got %v, want %s", what, err, message)
+	}
+}
+
+// A value that is not of the kind of the Go type is refused, with the error of the read.
+func TestTypedValuesOfAnotherKind(t *testing.T) {
+	schema := mustSchema(t, coverModule)
+	boolean := []byte{0x01, 0x01, 0xFF}
+	notInteger := "B is BOOLEAN, not INTEGER or ENUMERATED."
+	_, err := NewCodec[int](schema, "B").Decode(boolean, 0)
+	coverFails(t, "int", err, notInteger)
+	_, err = NewCodec[uint](schema, "B").Decode(boolean, 0)
+	coverFails(t, "uint", err, notInteger)
+	_, err = NewCodec[*int](schema, "B").Decode(boolean, 0)
+	coverFails(t, "*int", err, notInteger)
+	_, err = NewCodec[*big.Int](schema, "B").Decode(boolean, 0)
+	coverFails(t, "*big.Int", err, notInteger)
+	_, err = NewCodec[float64](schema, "B").Decode(boolean, 0)
+	coverFails(t, "float64", err, "B is BOOLEAN, not REAL.")
+	_, err = NewCodec[time.Time](schema, "B").Decode(boolean, 0)
+	coverFails(t, "time.Time", err, "B is BOOLEAN, not UTCTime, GeneralizedTime, DATE or DATE-TIME.")
+	_, err = NewCodec[BitString](schema, "B").Decode(boolean, 0)
+	coverFails(t, "BitString", err, "B is BOOLEAN, not BIT STRING.")
+	_, err = NewCodec[[]byte](schema, "B").Decode(boolean, 0)
+	coverFails(t, "[]byte", err, "B is BOOLEAN, not OCTET STRING.")
+	_, err = NewCodec[string](schema, "B").Decode(boolean, 0)
+	coverFails(t, "string", err, "B is BOOLEAN, not character string.")
+	_, err = NewCodec[string](schema, "O").Decode([]byte{0x04, 0x01, 0x41}, 0)
+	coverFails(t, "string of octets", err, "O: a value of OctetString can't be given as string.")
+	_, err = NewCodec[complex128](schema, "B").Decode(boolean, 0)
+	coverFails(t, "complex128", err, "B: a value of Boolean can't be given as complex128.")
+	_, err = NewCodec[[]int](schema, "B").Decode(boolean, 0)
+	coverFails(t, "[]int", err, "B: a value of Boolean can't be given as []int.")
+	_, err = NewCodec[struct{}](schema, "B").Decode(boolean, 0)
+	coverFails(t, "struct{}", err, "B: a value of Boolean can't be given as struct {}.")
+	_, err = NewCodec[struct{}](schema, "N").Encode(struct{}{}, DER)
+	coverFails(t, "struct{} to encode", err, "N: a value of Integer can't be given as struct {}.")
+}
+
+// A struct that has no field for what the value holds, or a field of the wrong type.
+func TestTypedStructsThatDoNotFit(t *testing.T) {
+	schema := mustSchema(t, coverModule)
+	type onlyB struct {
+		B *bool `miniber:"b"`
+	}
+	_, err := NewCodec[onlyB](schema, "C").Decode([]byte{0x02, 0x01, 0x05}, 0)
+	coverFails(t, "alternative", err, "has no field for the alternative a.")
+	_, err = NewCodec[onlyB](schema, "C").Decode([]byte{0x04, 0x00}, 0)
+	coverFails(t, "later alternative", err, "has no field for an alternative of a later version.")
+	choice := mustType(t, schema, "C")
+	err = structFromElement(newElement("C", choice, choice, nil), reflect.ValueOf(&onlyB{}).Elem(), "C")
+	coverFails(t, "nothing chosen", err, "C: no alternative chosen.")
+
+	type textExtensions struct {
+		A int    `miniber:"a"`
+		X string `miniber:",extensions"`
+	}
+	wrongField := "Q: the field for the components of later versions must be a []*Node."
+	_, err = NewCodec[textExtensions](schema, "Q").Decode([]byte{0x30, 0x05, 0x02, 0x01, 0x05, 0x05, 0x00}, 0)
+	coverFails(t, "extensions decoded", err, wrongField)
+	_, err = NewCodec[textExtensions](schema, "Q").Encode(textExtensions{A: 1}, DER)
+	coverFails(t, "extensions encoded", err, wrongField)
+
+	// A DEFAULT that has no value to give is left out.
+	type withNull struct {
+		N *struct{} `miniber:"n"`
+		A int       `miniber:"a"`
+	}
+	if value, err := NewCodec[withNull](schema, "D").Decode([]byte{0x30, 0x03, 0x02, 0x01, 0x05}, 0); err != nil || value.N != nil || value.A != 5 {
+		t.Errorf("got %+v (%v)", value, err)
+	}
+
+	// An alternative that is not a pointer is set when it is not zero.
+	type plainChoice struct {
+		A int `miniber:"a"`
+	}
+	if data, err := NewCodec[plainChoice](schema, "C").Encode(plainChoice{A: 5}, DER); err != nil || fmt.Sprintf("%X", data) != "020105" {
+		t.Errorf("got %X (%v)", data, err)
+	}
+	type wrongChoice struct {
+		Z int `miniber:"z"`
+	}
+	_, err = NewCodec[wrongChoice](schema, "C").Encode(wrongChoice{Z: 5}, DER)
+	coverFails(t, "wrong alternative", err, "C: z is not an alternative of CHOICE { a INTEGER, b BOOLEAN, ... }.")
+	type complexChoice struct {
+		A complex128 `miniber:"a"`
+	}
+	_, err = NewCodec[complexChoice](schema, "C").Encode(complexChoice{A: 1}, DER)
+	coverFails(t, "complex alternative", err, "C.a: a value of complex128 can't be encoded.")
+}
+
+// The object of a table constraint is found by the identifying component: of the field it is
+// written with, or of the UNIQUE field of the class; inside another component too.
+func TestTableConstraintsByOtherComponents(t *testing.T) {
+	schema := mustSchema(t, coverModule)
+	encodes := func(name string, value any, want string) {
+		t.Helper()
+		if data, err := schema.Encode(name, value, DER); err != nil || fmt.Sprintf("%X", data) != want {
+			t.Errorf("%s: got %X (%v), want %s", name, data, err, want)
+		}
+	}
+	refuses := func(name string, value any, message string) {
+		t.Helper()
+		_, err := schema.Encode(name, value, DER)
+		var failure *ValueError
+		if !errors.As(err, &failure) {
+			t.Errorf("%s: got %v", name, err)
+		}
+		coverFails(t, name, err, message)
+	}
+	noType := "has no typed representation: give a *Node or its encoded bytes, found int."
+	encodes("ByUnique", map[string]any{"type": "1.2.3.2", "value": 7}, "300806032A0302020107")
+	refuses("ByFlag", map[string]any{"type": true, "value": 7}, "ByFlag.value: ATTR.&Type "+noType)
+	refuses("NoKey", map[string]any{"type": "1.2.3.2", "value": 7}, "NoKey.value: PLAIN.&Type "+noType)
+	head := map[string]any{"kind": "1.2.3.2"}
+	encodes("Deep", map[string]any{"head": head, "value": 7}, "300A300506032A0302020107")
+	encodes("Late", map[string]any{"head": head, "value": 7}, "300CA003020107300506032A0302")
+	refuses("Late", map[string]any{"head": 5, "value": 7}, "Late.value: [0] EXPLICIT ATTR.&Type "+noType)
+	refuses("Late", map[string]any{"head": map[string]any{}, "value": 7}, "Late.value: [0] EXPLICIT ATTR.&Type "+noType)
+	refuses("Many", map[string]any{"type": "1.2.3.2", "values": 7}, "Many.values: expected a slice of values, found int.")
+	refuses("T", "\u00e9", "T: Character 'é' (U+00E9) is not allowed in VisibleString.")
+
+	// The identifying component given as a decoded element.
+	deep, err := schema.Decode(octets(t, "30 0A 30 05 06 03 2A 03 02 02 01 07"), "Deep", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodes("Late", map[string]any{"head": deep.Field("head"), "value": 7}, "300CA003020107300506032A0302")
+}
+
+// The contents of a string with a contents constraint: one value, read with the rules asked for.
+func TestContentsOfAStringAreOneValue(t *testing.T) {
+	schema := mustSchema(t, coverModule)
+	boxed, err := schema.Decode(octets(t, "04 03 02 01 05"), "Boxed", RequireCER)
+	if err != nil || boxed.definedValue == nil {
+		t.Fatalf("got %v (%v)", boxed, err)
+	}
+	two := octets(t, "04 06 02 01 05 02 01 05")
+	_, err = schema.Decode(two, "Boxed", CheckConstraints)
+	parseFails(t, err, "Boxed: the contents must be one value of INTEGER, found 2 (offset 0).")
+	if boxed, err = schema.Decode(two, "Boxed", 0); err != nil || boxed.definedValue != nil {
+		t.Errorf("got %v (%v)", boxed, err)
+	}
+}
+
+// ANY DEFINED BY: the type is found by an INTEGER too; not by a component that is absent, or that
+// is neither an OBJECT IDENTIFIER nor an INTEGER.
+func TestAnyDefinedByAnInteger(t *testing.T) {
+	schema := mustSchema(t, coverModule)
+	decoder := SchemaDecoder{Schema: schema, DefinedBy: map[string]*Type{"5": mustType(t, schema, "N")}}
+	byID := mustType(t, schema, "ById")
+	element, err := decoder.Decode(octets(t, "30 0D 02 01 05 A0 03 02 01 07 A1 03 02 01 08"), byID)
+	if err != nil || element.Field("v").definedValue == nil || element.Field("w").definedValue != nil {
+		t.Errorf("got %v (%v)", element, err)
+	}
+	element, err = decoder.Decode(octets(t, "30 0D 01 01 FF A0 03 02 01 07 A1 03 02 01 08"), byID)
+	if err != nil || element.Field("v").definedValue != nil || element.Field("w").definedValue != nil {
+		t.Errorf("got %v (%v)", element, err)
+	}
+}
+
+// A DEFAULT written in a module is given as the value the encoder takes, if it is one of the type.
+func TestDefaultValuesAsTheEncoderTakesThem(t *testing.T) {
+	const choice = `C ::= CHOICE { x INTEGER }  S ::= SEQUENCE { a C DEFAULT `
+	const holder = `S ::= SEQUENCE { a SEQUENCE { o `
+	cases := []struct {
+		body string
+		want string // empty: not a value of the type
+	}{
+		{`I ::= INTEGER { one(1) }  five I ::= 5  S ::= SEQUENCE { a I DEFAULT five }`, "5"},
+		{`S ::= SEQUENCE { a NULL DEFAULT 5 }`, ""},
+		{`S ::= SEQUENCE { a BIT STRING DEFAULT 5 }`, ""},
+		{`S ::= SEQUENCE { a REAL DEFAULT { mantissa 1, base 3, exponent 0 } }`, ""},
+		{`S ::= SEQUENCE { a REAL DEFAULT { mantissa 1, bass 2, exponent 0 } }`, ""},
+		{`S ::= SEQUENCE { a REAL DEFAULT { mantissa 1, base 2 } }`, ""},
+		{`S ::= SEQUENCE { a REAL DEFAULT { mantissa 3, base 2, exponent 1 } }`, "6"},
+		{`S ::= SEQUENCE { a REAL DEFAULT { mantissa 3, base 10, exponent 1 } }`, "30"},
+		{choice + `5 }`, ""},
+		{choice + `z : 5 }`, ""},
+		{choice + `x : TRUE }`, ""},
+		{choice + `x : 5 }`, "&{x 5}"},
+		{holder + `OBJECT IDENTIFIER } DEFAULT { o { 1 2 3 } } }`, "map[o:1.2.3]"},
+		{holder + `OBJECT IDENTIFIER } DEFAULT { o { 1 } } }`, ""},
+		{holder + `RELATIVE-OID } DEFAULT { o { 1 } } }`, "map[o:1]"},
+		{holder + `OBJECT IDENTIFIER } DEFAULT { o { TRUE FALSE } } }`, ""},
+		{holder + `INTEGER } DEFAULT { o 1, o 2 } }`, ""},
+		{holder + `INTEGER } DEFAULT { z 1 } }`, ""},
+		{holder + `INTEGER } DEFAULT { o TRUE } }`, ""},
+		{`S ::= SEQUENCE { a SEQUENCE OF INTEGER DEFAULT { 1, TRUE } }`, ""},
+		{`S ::= SEQUENCE { a SEQUENCE OF INTEGER DEFAULT 5 }`, ""},
+		{`S ::= SEQUENCE { a OCTET STRING DEFAULT '00000001'B }`, "[1]"},
+		{`S ::= SEQUENCE { a UTCTime DEFAULT "250101000000Z" }`, "250101000000Z"},
+	}
+	for _, c := range cases {
+		component := mustType(t, mustSchema(t, hostileModule(c.body)), "S").Components[0]
+		got := defaultInput(component.Type, component.DefaultValue, 0)
+		if c.want == "" {
+			if got != notAValue {
+				t.Errorf("%s: got %v, want no value", c.body, got)
+			}
+			continue
+		}
+		if text := fmt.Sprint(got); got == notAValue || text != c.want {
+			t.Errorf("%s: got %s, want %s", c.body, text, c.want)
 		}
 	}
 }

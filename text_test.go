@@ -178,6 +178,28 @@ func TestTextThatIsNotValidGivesParseError(t *testing.T) {
 	}
 }
 
+// realIsWrittenAs checks that the REAL of the shop module is the text in JSON and XML, and is read from it.
+func realIsWrittenAs(t *testing.T, schema *Schema, value float64, text string) {
+	t.Helper()
+	element := elementOf(t, schema, "R", value)
+	if got := jsonOf(t, schema, element, false); got != text {
+		t.Errorf("%g as JSON: got %s, want %s", value, got, text)
+	}
+	if got := xmlOf(t, schema, element, false); got != "<R>"+text+"</R>" {
+		t.Errorf("%g as XML: got %s", value, got)
+	}
+	if back, err := schema.FromJSON(text, "R", 0); err != nil {
+		t.Error(err)
+	} else if number, _ := back.Real(); number != value {
+		t.Errorf("%s from JSON: got %g", text, number)
+	}
+	if back, err := schema.FromXML("<R>"+text+"</R>", "R", 0); err != nil {
+		t.Error(err)
+	} else if number, _ := back.Real(); number != value {
+		t.Errorf("%s from XML: got %g", text, number)
+	}
+}
+
 func TestRealsAreWrittenAsTheOtherLibrariesWriteThem(t *testing.T) {
 	schema := mustSchema(t, shopModule)
 	for _, c := range []struct {
@@ -189,23 +211,7 @@ func TestRealsAreWrittenAsTheOtherLibrariesWriteThem(t *testing.T) {
 		{12345678901234568, "12345678901234568"}, {1e17, "1E+17"}, {1.2345678901234568e17, "1.2345678901234568E+17"},
 		{1e20, "1E+20"}, {1.7976931348623157e308, "1.7976931348623157E+308"}, {5e-324, "5E-324"}, {-12345600, "-12345600"},
 	} {
-		element := elementOf(t, schema, "R", c.value)
-		if got := jsonOf(t, schema, element, false); got != c.text {
-			t.Errorf("%g as JSON: got %s, want %s", c.value, got, c.text)
-		}
-		if got := xmlOf(t, schema, element, false); got != "<R>"+c.text+"</R>" {
-			t.Errorf("%g as XML: got %s", c.value, got)
-		}
-		if back, err := schema.FromJSON(c.text, "R", 0); err != nil {
-			t.Error(err)
-		} else if number, _ := back.Real(); number != c.value {
-			t.Errorf("%s from JSON: got %g", c.text, number)
-		}
-		if back, err := schema.FromXML("<R>"+c.text+"</R>", "R", 0); err != nil {
-			t.Error(err)
-		} else if number, _ := back.Real(); number != c.value {
-			t.Errorf("%s from XML: got %g", c.text, number)
-		}
+		realIsWrittenAs(t, schema, c.value, c.text)
 	}
 	if got := jsonOf(t, schema, elementOf(t, schema, "R", math.Copysign(0, -1)), false); got != `"-0"` {
 		t.Errorf("minus zero: got %s", got)
@@ -454,4 +460,28 @@ func FuzzFromXML(f *testing.F) {
 			t.Fatalf("%s: %s read again is %s, not %s (%v)", one.Name, written, hexOf(second), hexOf(first), err)
 		}
 	})
+}
+
+// The XML that is not read, where each is refused.
+func TestXMLThatIsNotRead(t *testing.T) {
+	schema := mustSchema(t, hostileModule("S ::= UTF8String  N ::= NULL"))
+	for _, c := range []struct {
+		xml, typeName, want string
+	}{
+		{`<S a="1>x</S>`, "S", "Invalid XML: attribute value not closed (line 1, position 6)."},
+		{"<S>&#x1G;</S>", "S", "Invalid XML: reference not allowed (line 1, position 4)."},
+		{"<S>&#1A;</S>", "S", "Invalid XML: reference not allowed (line 1, position 4)."},
+		{"<N><NULL/><other/></N>", "N", "N: an empty element expected (line 1, position 2)."},
+	} {
+		_, err := schema.FromXML(c.xml, c.typeName, 0)
+		parseFails(t, err, c.want)
+	}
+	// A reference with decimal digits is read.
+	element, err := schema.FromXML("<S>&#65;&#x42;</S>", "S", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, err := element.Text(); err != nil || text != "AB" {
+		t.Fatalf("got %q (%v)", text, err)
+	}
 }

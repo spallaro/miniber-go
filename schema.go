@@ -73,20 +73,7 @@ func ParseSchema(texts ...string) (schema *Schema, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			schema = nil
-			switch failure := r.(type) {
-			case *SchemaError:
-				err = failure
-			case *unsupportedAssignment:
-				// Inside a parameterized type, read when it is used: there is no assignment to skip.
-				err = &SchemaError{
-					Message:    strings.Replace(failure.message, ": skipped.", " here.", 1),
-					ModuleName: failure.moduleName, Line: failure.line, Column: failure.column,
-				}
-			case *missingModuleValue:
-				err = &SchemaError{Message: "A value comes from a module that is not given."}
-			default:
-				panic(r)
-			}
+			err = schemaFailure(r)
 		}
 	}()
 	s := &Schema{}
@@ -96,19 +83,7 @@ func ParseSchema(texts ...string) (schema *Schema, err error) {
 	names := map[string]bool{}
 	for _, module := range s.modules {
 		if names[module.Name] {
-			// The first name given twice, at its second module.
-			for _, first := range s.modules {
-				var same []*Module
-				for _, other := range s.modules {
-					if other.Name == first.Name {
-						same = append(same, other)
-					}
-				}
-				if len(same) > 1 {
-					second := same[1]
-					panic(&SchemaError{fmt.Sprintf("Module %s is given twice.", second.Name), second.Name, second.Line, second.Column})
-				}
-			}
+			failGivenTwice(s.modules)
 		}
 		names[module.Name] = true
 	}
@@ -116,6 +91,40 @@ func ParseSchema(texts ...string) (schema *Schema, err error) {
 	s.builtin = parseModules(builtinClasses, &none)[0]
 	newResolver(s).run()
 	return s, nil
+}
+
+// schemaFailure gives the error for what stopped the reading of the modules; anything that is
+// not one of its failures goes on.
+func schemaFailure(r any) *SchemaError {
+	switch failure := r.(type) {
+	case *SchemaError:
+		return failure
+	case *unsupportedAssignment:
+		// Inside a parameterized type, read when it is used: there is no assignment to skip.
+		return &SchemaError{
+			Message:    strings.Replace(failure.message, ": skipped.", " here.", 1),
+			ModuleName: failure.moduleName, Line: failure.line, Column: failure.column,
+		}
+	case *missingModuleValue:
+		return &SchemaError{Message: "A value comes from a module that is not given."}
+	}
+	panic(r)
+}
+
+// failGivenTwice stops with the error of the first name given twice, at its second module.
+func failGivenTwice(modules []*Module) {
+	for _, first := range modules {
+		var same []*Module
+		for _, other := range modules {
+			if other.Name == first.Name {
+				same = append(same, other)
+			}
+		}
+		if len(same) > 1 {
+			second := same[1]
+			panic(&SchemaError{fmt.Sprintf("Module %s is given twice.", second.Name), second.Name, second.Line, second.Column})
+		}
+	}
 }
 
 // Modules gives the modules, in the order given.

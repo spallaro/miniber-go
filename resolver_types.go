@@ -17,47 +17,18 @@ const maxValueNesting = 100
 // the elements it is made of, joined (UNION), in common (INTERSECTION), taken away (EXCEPT).
 func (r *resolver) evaluate(element *objectSetElement, set *ObjectSet, done, visiting map[*ObjectSet]bool) []*Object {
 	var result []*Object
-	leftOut := ""
-	if set.Name != "" {
-		leftOut = " " + set.Name
-	}
-	var seen *sameObjects
-	add := func(item *Object) {
-		if seen == nil {
-			seen = r.newSameObjects(nil)
-		}
-		if !seen.contains(item) {
-			result = append(result, item)
-			seen.add(item)
-		}
-	}
 	switch {
 	case element.allOfClass:
 		// ALL: the objects of the class that have a name in the modules given. Others can be met
 		// too: the set is open, like one with "...".
-		for _, item := range r.allObjects {
-			if item.Name != "" && item.Class == set.Class {
-				add(item)
-			}
-		}
+		result = r.namedObjectsOf(set.Class)
 		set.IsExtensible = true
 	case element.union != nil:
-		for _, part := range element.union {
-			for _, item := range r.evaluate(part, set, done, visiting) {
-				add(item)
-			}
-		}
+		result = r.evaluateUnion(element.union, set, done, visiting)
 	case element.intersection != nil:
 		result = r.evaluate(element.intersection[0], set, done, visiting)
 		for _, part := range element.intersection[1:] {
-			other := r.newSameObjects(r.evaluate(part, set, done, visiting))
-			var common []*Object
-			for _, item := range result {
-				if other.contains(item) {
-					common = append(common, item)
-				}
-			}
-			result = common
+			result = objectsAmong(result, r.newSameObjects(r.evaluate(part, set, done, visiting)), true)
 		}
 	case element.object != nil:
 		result = append(result, element.object)
@@ -65,53 +36,120 @@ func (r *resolver) evaluate(element *objectSetElement, set *ObjectSet, done, vis
 		result = append(result, r.flatten(element.set, done, visiting)...)
 		set.IsExtensible = set.IsExtensible || element.set.IsExtensible
 	default:
-		var named *Object
-		var inner *ObjectSet
-		if element.argumentsStart < 0 {
-			named = findNamed(r, element.reference, set.Module, func(m *Module) *ordered[*Object] { return &m.objects })
-			if named == nil {
-				inner = findNamed(r, element.reference, set.Module, func(m *Module) *ordered[*ObjectSet] { return &m.objectSets })
-			}
-		}
-		switch {
-		case named != nil && element.field == "":
-			result = append(result, named)
-		case named != nil:
-			field := named.Class.Field(element.field)
-			if field == nil || field.Kind != FieldObject && field.Kind != FieldObjectSet {
-				r.diagnose(fmt.Sprintf("%s.&%s is not an object or an object set: left out of the object set%s.",
-					element.reference, element.field, leftOut), set.Module.Name, element.line, element.column)
-			} else if given := named.Get(element.field); given != nil {
-				// object.&field: the object, or the objects of the set, given for the field.
-				if given.Object != nil {
-					result = append(result, given.Object)
-				}
-				if given.ObjectSet != nil {
-					result = append(result, r.flatten(given.ObjectSet, done, visiting)...)
-				}
-			}
-		case inner != nil:
-			result = append(result, r.flatten(inner, done, visiting)...)
-			set.IsExtensible = set.IsExtensible || inner.IsExtensible // objects not listed can be met in it too
-		default:
-			// Not defined, passed over, or of a module that was not given.
-			parameters := ""
-			if element.argumentsStart >= 0 {
-				parameters = "{...}"
-			}
-			r.diagnose(fmt.Sprintf("%s%s is not available: left out of the object set%s.", element.reference, parameters, leftOut),
-				set.Module.Name, element.line, element.column)
-		}
+		result = r.evaluateReference(element, set, done, visiting)
 	}
 	if element.except != nil {
-		without := r.newSameObjects(r.evaluate(element.except, set, done, visiting))
-		var kept []*Object
-		for _, item := range result {
-			if !without.contains(item) {
-				kept = append(kept, item)
-			}
+		result = objectsAmong(result, r.newSameObjects(r.evaluate(element.except, set, done, visiting)), false)
+	}
+	return result
+}
+
+// distinctObjects gathers objects, each of them once.
+type distinctObjects struct {
+	r    *resolver
+	list []*Object
+	seen *sameObjects
+}
+
+// add adds an object, if it is not there yet.
+func (d *distinctObjects) add(item *Object) {
+	if d.seen == nil {
+		d.seen = d.r.newSameObjects(nil)
+	}
+	if !d.seen.contains(item) {
+		d.list = append(d.list, item)
+		d.seen.add(item)
+	}
+}
+
+// namedObjectsOf gives the objects of a class that have a name in the modules given.
+func (r *resolver) namedObjectsOf(class *ObjectClass) []*Object {
+	distinct := distinctObjects{r: r}
+	for _, item := range r.allObjects {
+		if item.Name != "" && item.Class == class {
+			distinct.add(item)
 		}
-		result = kept
+	}
+	return distinct.list
+}
+
+// evaluateUnion gives the objects of the elements of a set, joined.
+func (r *resolver) evaluateUnion(parts []*objectSetElement, set *ObjectSet, done, visiting map[*ObjectSet]bool) []*Object {
+	distinct := distinctObjects{r: r}
+	for _, part := range parts {
+		for _, item := range r.evaluate(part, set, done, visiting) {
+			distinct.add(item)
+		}
+	}
+	return distinct.list
+}
+
+// objectsAmong gives the objects that are among the others (in true), or that are not (in false).
+func objectsAmong(objects []*Object, others *sameObjects, in bool) []*Object {
+	var kept []*Object
+	for _, item := range objects {
+		if others.contains(item) == in {
+			kept = append(kept, item)
+		}
+	}
+	return kept
+}
+
+// leftOutOf gives the end of the diagnostics about what is left out of a set: its name, if it
+// has one.
+func leftOutOf(set *ObjectSet) string {
+	if set.Name != "" {
+		return " " + set.Name
+	}
+	return ""
+}
+
+// evaluateReference gives the objects of an element of a set that is a name: an object, what an
+// object gives for a field, or the objects of a set.
+func (r *resolver) evaluateReference(element *objectSetElement, set *ObjectSet, done, visiting map[*ObjectSet]bool) []*Object {
+	var named *Object
+	var inner *ObjectSet
+	if element.argumentsStart < 0 {
+		named = findNamed(r, element.reference, set.Module, func(m *Module) *ordered[*Object] { return &m.objects })
+		if named == nil {
+			inner = findNamed(r, element.reference, set.Module, func(m *Module) *ordered[*ObjectSet] { return &m.objectSets })
+		}
+	}
+	var result []*Object
+	switch {
+	case named != nil && element.field == "":
+		result = append(result, named)
+	case named != nil:
+		result = r.evaluateField(named, element, set, done, visiting)
+	case inner != nil:
+		result = append(result, r.flatten(inner, done, visiting)...)
+		set.IsExtensible = set.IsExtensible || inner.IsExtensible // objects not listed can be met in it too
+	default:
+		// Not defined, passed over, or of a module that was not given.
+		parameters := ""
+		if element.argumentsStart >= 0 {
+			parameters = "{...}"
+		}
+		r.diagnose(fmt.Sprintf("%s%s is not available: left out of the object set%s.", element.reference, parameters, leftOutOf(set)),
+			set.Module.Name, element.line, element.column)
+	}
+	return result
+}
+
+// evaluateField gives object.&field: the object, or the objects of the set, given for the field.
+func (r *resolver) evaluateField(named *Object, element *objectSetElement, set *ObjectSet, done, visiting map[*ObjectSet]bool) []*Object {
+	var result []*Object
+	field := named.Class.Field(element.field)
+	if field == nil || field.Kind != FieldObject && field.Kind != FieldObjectSet {
+		r.diagnose(fmt.Sprintf("%s.&%s is not an object or an object set: left out of the object set%s.",
+			element.reference, element.field, leftOutOf(set)), set.Module.Name, element.line, element.column)
+	} else if given := named.Get(element.field); given != nil {
+		if given.Object != nil {
+			result = append(result, given.Object)
+		}
+		if given.ObjectSet != nil {
+			result = append(result, r.flatten(given.ObjectSet, done, visiting)...)
+		}
 	}
 	return result
 }
@@ -207,17 +245,7 @@ func (r *resolver) lookup(reference *Type) *Type {
 	module := reference.Module
 	name := reference.ReferenceName
 	if reference.ReferenceModule != "" {
-		other := r.schema.Module(reference.ReferenceModule)
-		if other == nil {
-			r.warn(fmt.Sprintf("Module %s is not given: %s.%s can't be resolved.",
-				reference.ReferenceModule, reference.ReferenceModule, name), reference)
-			return nil
-		}
-		t := other.types.at(name)
-		if t == nil {
-			panic(r.err(fmt.Sprintf("Type %s is not defined in module %s.", name, other.Name), reference))
-		}
-		return t
+		return r.lookupIn(reference)
 	}
 	if local := module.types.at(name); local != nil {
 		return local
@@ -226,21 +254,7 @@ func (r *resolver) lookup(reference *Type) *Type {
 		return unsupportedType(name, reference)
 	}
 	if from, ok := module.imports.get(name); ok {
-		other := r.schema.Module(from)
-		if other == nil {
-			return nil // reported once for each module
-		}
-		if imported := other.types.at(name); imported != nil {
-			return imported
-		}
-		if other.unsupportedNames[name] || isBuiltinClass(name) {
-			return unsupportedType(name, reference)
-		}
-		builtinImported := r.builtin(name, reference)
-		if builtinImported == nil {
-			panic(r.err(fmt.Sprintf("Type %s is imported from %s, but %s doesn't define it.", name, from, from), reference))
-		}
-		return builtinImported
+		return r.lookupImported(reference, from)
 	}
 	if isBuiltinClass(name) {
 		return unsupportedType(name, reference) // built-in information object classes (X.681 annex A, B)
@@ -250,6 +264,43 @@ func (r *resolver) lookup(reference *Type) *Type {
 		panic(r.err(fmt.Sprintf("Type %s is not defined.", name), reference))
 	}
 	return found
+}
+
+// lookupIn gives the type of a reference written as Module.Name; nil if the module is not given.
+func (r *resolver) lookupIn(reference *Type) *Type {
+	name := reference.ReferenceName
+	other := r.schema.Module(reference.ReferenceModule)
+	if other == nil {
+		r.warn(fmt.Sprintf("Module %s is not given: %s.%s can't be resolved.",
+			reference.ReferenceModule, reference.ReferenceModule, name), reference)
+		return nil
+	}
+	t := other.types.at(name)
+	if t == nil {
+		panic(r.err(fmt.Sprintf("Type %s is not defined in module %s.", name, other.Name), reference))
+	}
+	return t
+}
+
+// lookupImported gives the type of a reference to a name imported from a module; nil if the
+// module is not given.
+func (r *resolver) lookupImported(reference *Type, from string) *Type {
+	name := reference.ReferenceName
+	other := r.schema.Module(from)
+	if other == nil {
+		return nil // reported once for each module
+	}
+	if imported := other.types.at(name); imported != nil {
+		return imported
+	}
+	if other.unsupportedNames[name] || isBuiltinClass(name) {
+		return unsupportedType(name, reference)
+	}
+	builtinImported := r.builtin(name, reference)
+	if builtinImported == nil {
+		panic(r.err(fmt.Sprintf("Type %s is imported from %s, but %s doesn't define it.", name, from, from), reference))
+	}
+	return builtinImported
 }
 
 var builtinTypes = map[string]UniversalType{
@@ -336,62 +387,17 @@ func (r *resolver) expand(t *Type) {
 			components = append(components, c)
 			continue
 		}
-		of := c.componentsOf.Resolve()
+		of := r.includedType(t, c)
 		if of == nil {
-			r.warn("COMPONENTS OF a type that can't be resolved: no components included.", c.componentsOf)
 			continue
 		}
-		if of.Kind != t.Kind {
-			panic(r.err(fmt.Sprintf("COMPONENTS OF in a %v must refer to a %v.", t.Kind, t.Kind), c.componentsOf))
-		}
-		r.expandDepth++
-		if r.expandDepth > maxNesting {
-			panic(r.err(fmt.Sprintf("COMPONENTS OF nested more than %d levels.", maxNesting), c.componentsOf))
-		}
-		r.expand(of)
-		r.expandDepth--
-		// X.690 25.5: only the root components are included, as copies (they may be tagged again).
-		for _, included := range of.Components {
-			if !included.IsExtensionAddition {
-				// A type can include another twice over, which includes another twice over: the
-				// components double at every level.
-				if len(components) >= maxComponents {
-					panic(r.err(tooManyComponents, t))
-				}
-				components = append(components, included.with(included.Type.clone(), c.IsExtensionAddition))
-			}
-		}
+		components = r.include(components, of, c, t)
 		includes = true
 	}
 	if len(components) > maxComponents && includes {
 		panic(r.err(tooManyComponents, t))
 	}
-	// X.680 25.3: AUTOMATIC TAGS tags the components [0], [1]... if none of the root components
-	// written in this type has a tag.
-	if t.Module.TagDefault == AutomaticTags {
-		tagged := false
-		for _, c := range *t.parsedComponents {
-			tagged = tagged || c.componentsOf == nil && !c.IsExtensionAddition && c.Type.Tag != nil
-		}
-		if !tagged {
-			number := 0
-			for _, additions := range []bool{false, true} {
-				for _, c := range components {
-					if c.IsExtensionAddition != additions {
-						continue
-					}
-					if c.Type.Tag != nil {
-						c.Type = c.Type.clone()
-					}
-					tag := ContextTag(number)
-					number++
-					c.Type.Tag = &tag
-					c.Type.writtenTagMode = NoTagMode
-					c.Type.TagMode = NoTagMode
-				}
-			}
-		}
-	}
+	r.tagAutomatically(t, components)
 	// COMPONENTS OF can bring in a second component without a name: it is named as one written here.
 	nameUnnamed(components)
 	t.Components = components
@@ -404,24 +410,82 @@ func (r *resolver) expand(t *Type) {
 	r.expanded[t] = true
 }
 
+// includedType gives the type a COMPONENTS OF written in t refers to, expanded; nil if it can't
+// be resolved.
+func (r *resolver) includedType(t *Type, c *Component) *Type {
+	of := c.componentsOf.Resolve()
+	if of == nil {
+		r.warn("COMPONENTS OF a type that can't be resolved: no components included.", c.componentsOf)
+		return nil
+	}
+	if of.Kind != t.Kind {
+		panic(r.err(fmt.Sprintf("COMPONENTS OF in a %v must refer to a %v.", t.Kind, t.Kind), c.componentsOf))
+	}
+	r.expandDepth++
+	if r.expandDepth > maxNesting {
+		panic(r.err(fmt.Sprintf("COMPONENTS OF nested more than %d levels.", maxNesting), c.componentsOf))
+	}
+	r.expand(of)
+	r.expandDepth--
+	return of
+}
+
+// include adds to the components of t the root components of a type, as copies (X.690 25.5: they
+// may be tagged again).
+func (r *resolver) include(components []*Component, of *Type, c *Component, t *Type) []*Component {
+	for _, included := range of.Components {
+		if included.IsExtensionAddition {
+			continue
+		}
+		// A type can include another twice over, which includes another twice over: the
+		// components double at every level.
+		if len(components) >= maxComponents {
+			panic(r.err(tooManyComponents, t))
+		}
+		components = append(components, included.with(included.Type.clone(), c.IsExtensionAddition))
+	}
+	return components
+}
+
+// hasWrittenTag reports whether a root component written in the type has a tag.
+func hasWrittenTag(t *Type) bool {
+	for _, c := range *t.parsedComponents {
+		if c.componentsOf == nil && !c.IsExtensionAddition && c.Type.Tag != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// tagAutomatically tags the components [0], [1]... in a module with AUTOMATIC TAGS, if none of
+// the root components written in the type has a tag (X.680 25.3).
+func (r *resolver) tagAutomatically(t *Type, components []*Component) {
+	if t.Module.TagDefault != AutomaticTags || hasWrittenTag(t) {
+		return
+	}
+	number := 0
+	for _, additions := range []bool{false, true} {
+		for _, c := range components {
+			if c.IsExtensionAddition != additions {
+				continue
+			}
+			if c.Type.Tag != nil {
+				c.Type = c.Type.clone()
+			}
+			tag := ContextTag(number)
+			number++
+			c.Type.Tag = &tag
+			c.Type.writtenTagMode = NoTagMode
+			c.Type.TagMode = NoTagMode
+		}
+	}
+}
+
 // --- 3. Tag modes, named numbers ---
 
 func (r *resolver) finish(t *Type) {
 	if t.Tag != nil && t.TagMode == NoTagMode {
-		choiceLike := isUntaggedChoiceLike(t)
-		switch {
-		case t.writtenTagMode == ImplicitMode && choiceLike:
-			r.warn("IMPLICIT can't be used on an untagged CHOICE, ANY or open type (X.680 31.2.9): taken as EXPLICIT.", t)
-			t.TagMode = ExplicitMode
-		case t.writtenTagMode != NoTagMode:
-			t.TagMode = t.writtenTagMode
-		case t.Module.TagDefault == ExplicitTags || choiceLike:
-			// X.680 31.2.7: in IMPLICIT and AUTOMATIC modules, tags are implicit unless the tagged
-			// type is an untagged CHOICE, ANY or open type.
-			t.TagMode = ExplicitMode
-		default:
-			t.TagMode = ImplicitMode
-		}
+		r.setTagMode(t)
 	}
 	if t.Module.ExtensibilityImplied &&
 		(t.Kind == KindSequence || t.Kind == KindSet || t.Kind == KindChoice || t.Kind == KindEnumerated) {
@@ -430,13 +494,35 @@ func (r *resolver) finish(t *Type) {
 	if len(t.NamedNumbers) > 0 {
 		r.resolveNamedNumbers(t)
 		if t.Kind == KindBitString {
-			// The number of a bit is its place in the string: a value with the bit set has all the
-			// octets before it.
-			for _, bit := range t.NamedNumbers {
-				if bit.Number != nil && (bit.Number.Sign() < 0 || bit.Number.Cmp(big.NewInt(maxNamedBit)) > 0) {
-					panic(r.err(fmt.Sprintf("%s: the number of a named bit must be from 0 to %d.", bit.Name, maxNamedBit), t))
-				}
-			}
+			r.checkNamedBits(t)
+		}
+	}
+}
+
+// setTagMode says whether the tag of a type is implicit or explicit, where it was not yet known.
+func (r *resolver) setTagMode(t *Type) {
+	choiceLike := isUntaggedChoiceLike(t)
+	switch {
+	case t.writtenTagMode == ImplicitMode && choiceLike:
+		r.warn("IMPLICIT can't be used on an untagged CHOICE, ANY or open type (X.680 31.2.9): taken as EXPLICIT.", t)
+		t.TagMode = ExplicitMode
+	case t.writtenTagMode != NoTagMode:
+		t.TagMode = t.writtenTagMode
+	case t.Module.TagDefault == ExplicitTags || choiceLike:
+		// X.680 31.2.7: in IMPLICIT and AUTOMATIC modules, tags are implicit unless the tagged
+		// type is an untagged CHOICE, ANY or open type.
+		t.TagMode = ExplicitMode
+	default:
+		t.TagMode = ImplicitMode
+	}
+}
+
+// checkNamedBits checks the numbers of the named bits: the number of a bit is its place in the
+// string, and a value with the bit set has all the octets before it.
+func (r *resolver) checkNamedBits(t *Type) {
+	for _, bit := range t.NamedNumbers {
+		if bit.Number != nil && (bit.Number.Sign() < 0 || bit.Number.Cmp(big.NewInt(maxNamedBit)) > 0) {
+			panic(r.err(fmt.Sprintf("%s: the number of a named bit must be from 0 to %d.", bit.Name, maxNamedBit), t))
 		}
 	}
 }
@@ -519,24 +605,35 @@ func (r *resolver) resolveNamedNumbers(t *Type) {
 		if n.Value == nil {
 			continue
 		}
-		var number *big.Int
-		ignoreMissing(func() {
-			number = r.integerValue(n.Value, t.Module, map[*ValueAssignment]bool{}, nil)
-		})
-		if number == nil && n.Value.Kind == ValueIdentifier && r.fromMissingModule(n.Value.Text, t.Module) {
-			r.warn(fmt.Sprintf("%s: %v comes from a module that is not given: numbered 0.", n.Name, n.Value), t)
-			number = new(big.Int)
-		}
-		if number == nil {
-			panic(r.err(fmt.Sprintf("%s: %v is not an INTEGER value.", n.Name, n.Value), t))
-		}
+		number := r.namedNumber(n, t)
 		n.Number = number
 		used[number.String()] = true
 		if number.Cmp(maxRoot) > 0 {
 			maxRoot = number
 		}
 	}
-	// X.680 20.3: ENUMERATED items without a number get the lowest numbers not used.
+	numberTheOthers(t, used, maxRoot)
+}
+
+// namedNumber gives the number written for a named number.
+func (r *resolver) namedNumber(n *NamedNumber, t *Type) *big.Int {
+	var number *big.Int
+	ignoreMissing(func() {
+		number = r.integerValue(n.Value, t.Module, map[*ValueAssignment]bool{}, nil)
+	})
+	if number == nil && n.Value.Kind == ValueIdentifier && r.fromMissingModule(n.Value.Text, t.Module) {
+		r.warn(fmt.Sprintf("%s: %v comes from a module that is not given: numbered 0.", n.Name, n.Value), t)
+		number = new(big.Int)
+	}
+	if number == nil {
+		panic(r.err(fmt.Sprintf("%s: %v is not an INTEGER value.", n.Name, n.Value), t))
+	}
+	return number
+}
+
+// numberTheOthers gives the ENUMERATED items without a number the lowest numbers not used
+// (X.680 20.3).
+func numberTheOthers(t *Type, used map[string]bool, maxRoot *big.Int) {
 	one := big.NewInt(1)
 	next := new(big.Int)
 	for _, n := range t.NamedNumbers {
@@ -729,138 +826,206 @@ func arcsOf(dotted string) []*big.Int {
 // references are followed.
 func (r *resolver) oid(value *Value, module *Module, visiting map[*ValueAssignment]bool, relative bool) string {
 	if value.Kind == ValueIdentifier && visiting != nil {
-		// oid-value ::= other-oid-value
-		var target *ValueAssignment
-		if value.argumentsStart >= 0 {
-			target = r.valueInstance(value, module)
-			if target == nil {
-				panic(r.errAt(fmt.Sprintf("Parameterized value %s{...} is not defined.", value.Text), value, module))
-			}
-		} else {
-			target = r.findValueOrThrow(value, value.Text, module)
-		}
-		r.resolveValueAssignment(target, visiting)
-		return r.oidOf(target, value.Text, value, module)
+		return r.oidReference(value, module, visiting)
 	}
 	if value.Kind != ValueBraces {
 		panic(r.errAt(fmt.Sprintf("Expected an OBJECT IDENTIFIER value, found %v.", value), value, module))
 	}
-	var arcs []*big.Int
+	reader := oidReader{r: r, value: value, module: module, visiting: visiting, relative: relative}
 	for i := 0; i < len(value.Elements); i++ {
-		e := value.Elements[i]
-		if e.Kind == ValueInteger && e.Number != nil && e.Number.Sign() >= 0 {
-			arcs = append(arcs, e.Number)
-			continue
-		}
-		if e.Kind != ValueIdentifier {
-			panic(r.errAt(fmt.Sprintf("Invalid OBJECT IDENTIFIER component %v.", e), e, module))
-		}
-		if e.writtenNumber != nil {
-			arcs = append(arcs, e.writtenNumber)
-			continue
-		}
-		// name{...}: a parameterized value with what is given for its parameters, written here
-		// (the braces are the next element) or given for a parameter. First, it can be an OBJECT
-		// IDENTIFIER the others follow; anywhere, an INTEGER.
-		var use *Value
-		if e.argumentsStart >= 0 {
-			use = e
-		}
-		var given *Value
-		if i+1 < len(value.Elements) {
-			given = value.Elements[i+1]
-		}
-		if use == nil && given != nil && given.Kind == ValueBraces && given.bracesStart >= 0 &&
-			findNamed(r, e.Text, module, func(m *Module) *ordered[*parameterizedType] { return &m.parameterizedValues }) != nil {
-			use = newValue(ValueIdentifier, e.Text, e.Line, e.Column)
-			use.argumentsStart = given.bracesStart
-			use.environment = given.environment
-			i++
-		}
-		if use != nil && visiting != nil {
-			instance := r.valueInstance(use, module)
-			if instance == nil {
-				panic(r.errAt(fmt.Sprintf("Parameterized value %s{...} is not defined.", e.Text), e, module))
-			}
-			r.resolveValueAssignment(instance, visiting)
-			start := instance.Value.ObjectIdentifier
-			one := instance.Value.Number
-			if len(arcs) == 0 && start != "" {
-				arcs = append(arcs, arcsOf(start)...)
-			} else if one != nil && one.Sign() >= 0 {
-				arcs = append(arcs, one)
-			} else {
-				panic(r.errAt(e.Text+"{...} is not an INTEGER value.", e, module))
-			}
-			continue
-		}
-		if len(e.Elements) == 1 {
-			// name(valuereference)
-			following := visiting
-			if following == nil {
-				following = map[*ValueAssignment]bool{}
-			}
-			number := r.integerValue(e.Elements[0], module, following, nil)
-			if number == nil {
-				panic(r.errAt(fmt.Sprintf("%v is not an INTEGER value.", e.Elements[0]), e, module))
-			}
-			arcs = append(arcs, number)
-			continue
-		}
-		if !relative && len(arcs) == 0 {
-			if root := wellKnownRoot(e.Text); root >= 0 {
-				arcs = append(arcs, big.NewInt(int64(root)))
-				continue
-			}
-		}
-		if !relative && len(arcs) == 1 {
-			if second := wellKnownSecond(arcs[0], e.Text); second >= 0 {
-				arcs = append(arcs, big.NewInt(int64(second)))
-				continue
-			}
-		}
-		if i == 0 && visiting != nil {
-			if r.findValue(e.Text, module) == nil && r.fromMissingModule(e.Text, module) {
-				panic(&missingModuleValue{})
-			}
-			target := r.findValueOrThrow(e, e.Text, module)
-			r.resolveValueAssignment(target, visiting)
-			arcs = append(arcs, arcsOf(r.oidOf(target, e.Text, e, module))...)
-			continue
-		}
-		if visiting != nil {
-			if numberValue := r.findValue(e.Text, module); numberValue != nil {
-				r.resolveValueAssignment(numberValue, visiting)
-				if numberValue.Value.Number != nil {
-					arcs = append(arcs, numberValue.Value.Number)
-					continue
-				}
-			}
-		}
-		if r.fromMissingModule(e.Text, module) {
-			panic(&missingModuleValue{})
-		}
-		panic(r.errAt(fmt.Sprintf("Unknown OBJECT IDENTIFIER component %s.", e.Text), e, module))
+		i += reader.component(i)
 	}
-	if len(arcs) == 0 || !relative && len(arcs) < 2 {
-		panic(r.errAt("An OBJECT IDENTIFIER needs at least two components.", value, module))
+	return reader.text()
+}
+
+// oidReference gives the OBJECT IDENTIFIER of "oid-value ::= other-oid-value".
+func (r *resolver) oidReference(value *Value, module *Module, visiting map[*ValueAssignment]bool) string {
+	var target *ValueAssignment
+	if value.argumentsStart >= 0 {
+		target = r.valueInstance(value, module)
+		if target == nil {
+			panic(r.errAt(fmt.Sprintf("Parameterized value %s{...} is not defined.", value.Text), value, module))
+		}
+	} else {
+		target = r.findValueOrThrow(value, value.Text, module)
+	}
+	r.resolveValueAssignment(target, visiting)
+	return r.oidOf(target, value.Text, value, module)
+}
+
+// oidReader reads the components of an OBJECT IDENTIFIER value written in braces.
+type oidReader struct {
+	r        *resolver
+	value    *Value
+	module   *Module
+	visiting map[*ValueAssignment]bool
+	relative bool
+	arcs     []*big.Int
+}
+
+// component reads the component at an index, and gives how many of the elements after it were
+// part of it.
+func (o *oidReader) component(i int) int {
+	e := o.value.Elements[i]
+	if e.Kind == ValueInteger && e.Number != nil && e.Number.Sign() >= 0 {
+		o.arcs = append(o.arcs, e.Number)
+		return 0
+	}
+	if e.Kind != ValueIdentifier {
+		panic(o.r.errAt(fmt.Sprintf("Invalid OBJECT IDENTIFIER component %v.", e), e, o.module))
+	}
+	if e.writtenNumber != nil {
+		o.arcs = append(o.arcs, e.writtenNumber)
+		return 0
+	}
+	use, taken := o.parameterizedUse(i)
+	if use != nil && o.visiting != nil {
+		o.instance(e, use)
+		return taken
+	}
+	o.named(e, i == 0)
+	return taken
+}
+
+// parameterizedUse gives name{...} at an index: a parameterized value with what is given for its
+// parameters, written here (the braces are the next element, and taken is 1) or given for a
+// parameter. Nil if the component is not one.
+func (o *oidReader) parameterizedUse(i int) (use *Value, taken int) {
+	e := o.value.Elements[i]
+	if e.argumentsStart >= 0 {
+		return e, 0
+	}
+	if i+1 >= len(o.value.Elements) {
+		return nil, 0
+	}
+	given := o.value.Elements[i+1]
+	if given.Kind == ValueBraces && given.bracesStart >= 0 &&
+		findNamed(o.r, e.Text, o.module, func(m *Module) *ordered[*parameterizedType] { return &m.parameterizedValues }) != nil {
+		use = newValue(ValueIdentifier, e.Text, e.Line, e.Column)
+		use.argumentsStart = given.bracesStart
+		use.environment = given.environment
+		return use, 1
+	}
+	return nil, 0
+}
+
+// instance adds the components a parameterized value gives: first, it can be an OBJECT IDENTIFIER
+// the others follow; anywhere, an INTEGER.
+func (o *oidReader) instance(e, use *Value) {
+	instance := o.r.valueInstance(use, o.module)
+	if instance == nil {
+		panic(o.r.errAt(fmt.Sprintf("Parameterized value %s{...} is not defined.", e.Text), e, o.module))
+	}
+	o.r.resolveValueAssignment(instance, o.visiting)
+	start := instance.Value.ObjectIdentifier
+	one := instance.Value.Number
+	if len(o.arcs) == 0 && start != "" {
+		o.arcs = append(o.arcs, arcsOf(start)...)
+	} else if one != nil && one.Sign() >= 0 {
+		o.arcs = append(o.arcs, one)
+	} else {
+		panic(o.r.errAt(e.Text+"{...} is not an INTEGER value.", e, o.module))
+	}
+}
+
+// named adds the component a name stands for: name(valuereference), a well-known name, another
+// OBJECT IDENTIFIER as the first component, an INTEGER value.
+func (o *oidReader) named(e *Value, first bool) {
+	if len(e.Elements) == 1 {
+		o.numbered(e)
+		return
+	}
+	if !o.relative && o.wellKnown(e.Text) {
+		return
+	}
+	if first && o.visiting != nil {
+		o.start(e)
+		return
+	}
+	if o.visiting != nil && o.integer(e) {
+		return
+	}
+	if o.r.fromMissingModule(e.Text, o.module) {
+		panic(&missingModuleValue{})
+	}
+	panic(o.r.errAt(fmt.Sprintf("Unknown OBJECT IDENTIFIER component %s.", e.Text), e, o.module))
+}
+
+// numbered adds the component of name(valuereference).
+func (o *oidReader) numbered(e *Value) {
+	following := o.visiting
+	if following == nil {
+		following = map[*ValueAssignment]bool{}
+	}
+	number := o.r.integerValue(e.Elements[0], o.module, following, nil)
+	if number == nil {
+		panic(o.r.errAt(fmt.Sprintf("%v is not an INTEGER value.", e.Elements[0]), e, o.module))
+	}
+	o.arcs = append(o.arcs, number)
+}
+
+// wellKnown adds the first or the second component from its X.660 name, and reports whether the
+// name is one of those.
+func (o *oidReader) wellKnown(name string) bool {
+	number := -1
+	switch len(o.arcs) {
+	case 0:
+		number = wellKnownRoot(name)
+	case 1:
+		number = wellKnownSecond(o.arcs[0], name)
+	}
+	if number < 0 {
+		return false
+	}
+	o.arcs = append(o.arcs, big.NewInt(int64(number)))
+	return true
+}
+
+// start adds the components of the OBJECT IDENTIFIER value the first component names.
+func (o *oidReader) start(e *Value) {
+	if o.r.findValue(e.Text, o.module) == nil && o.r.fromMissingModule(e.Text, o.module) {
+		panic(&missingModuleValue{})
+	}
+	target := o.r.findValueOrThrow(e, e.Text, o.module)
+	o.r.resolveValueAssignment(target, o.visiting)
+	o.arcs = append(o.arcs, arcsOf(o.r.oidOf(target, e.Text, e, o.module))...)
+}
+
+// integer adds the component an INTEGER value gives, and reports whether the name is one.
+func (o *oidReader) integer(e *Value) bool {
+	numberValue := o.r.findValue(e.Text, o.module)
+	if numberValue == nil {
+		return false
+	}
+	o.r.resolveValueAssignment(numberValue, o.visiting)
+	if numberValue.Value.Number == nil {
+		return false
+	}
+	o.arcs = append(o.arcs, numberValue.Value.Number)
+	return true
+}
+
+// text checks the components read and gives them in dotted form.
+func (o *oidReader) text() string {
+	if len(o.arcs) == 0 || !o.relative && len(o.arcs) < 2 {
+		panic(o.r.errAt("An OBJECT IDENTIFIER needs at least two components.", o.value, o.module))
 	}
 	// A value can start with another, which starts with another: each one is written whole, and a
 	// chain of them takes a memory that grows with the square of its length.
-	if len(arcs) > maxOIDComponents {
-		panic(r.errAt(fmt.Sprintf("An OBJECT IDENTIFIER value of more than %d components is not supported.", maxOIDComponents), value, module))
+	if len(o.arcs) > maxOIDComponents {
+		panic(o.r.errAt(fmt.Sprintf("An OBJECT IDENTIFIER value of more than %d components is not supported.", maxOIDComponents), o.value, o.module))
 	}
 	// What no encoding can hold (MaxOIDSubidentifierOctets).
-	for _, arc := range arcs {
+	for _, arc := range o.arcs {
 		if arc.Cmp(maxOIDComponent) > 0 {
 			name := "OBJECT IDENTIFIER"
-			if relative {
+			if o.relative {
 				name = "RELATIVE-OID"
 			}
-			panic(r.errAt(name+" arc too large (maximum 64 octets).", value, module))
+			panic(o.r.errAt(name+" arc too large (maximum 64 octets).", o.value, o.module))
 		}
 	}
-	return joinStrings(arcs, ".")
+	return joinStrings(o.arcs, ".")
 }
 
 func (r *resolver) warn(message string, at *Type) {
@@ -1014,46 +1179,13 @@ func fromUnresolved(assignment *ValueAssignment) bool {
 // has none (a set written in place). Nil if something has no name, and no class is given.
 func argumentNames(given []*argument) []string {
 	names := []string{}
-	className := ""
+	className := classNameAmong(given)
 	for _, arg := range given {
-		if arg.class != nil {
-			className = arg.class.Name
-			break
+		name, leftOut := nameOfArgument(arg, len(given) > 1)
+		if leftOut {
+			continue
 		}
-	}
-	for _, arg := range given {
-		name := ""
-		switch {
-		case arg.class != nil:
-			if len(given) > 1 {
-				continue
-			}
-			name = arg.class.Name
-		case arg.typ != nil:
-			t := arg.typ
-			if t.Kind == KindReference {
-				if t.argumentsStart < 0 && t.Tag == nil {
-					name = t.ReferenceName
-				}
-			} else if t.Tag == nil && len(*t.parsedComponents) == 0 && t.ElementType == nil && len(t.NamedNumbers) == 0 {
-				name = t.String()
-			}
-		case arg.value != nil:
-			if arg.value.Kind == ValueIdentifier || arg.value.Kind == ValueInteger {
-				name = arg.text
-			}
-		default:
-			if arg.object != nil && arg.object.Name != "" {
-				name = arg.object.Name
-			} else if arg.objectSet != nil {
-				name = arg.objectSet.Name
-			}
-		}
-		plain := name != ""
-		for _, unit := range utf16.Encode([]rune(name)) {
-			plain = plain && (isLetterOrDigitUnit(unit) || unit == '-' || unit == ' ')
-		}
-		if !plain {
+		if !isPlainName(name) {
 			if className != "" {
 				return []string{className}
 			}
@@ -1062,6 +1194,63 @@ func argumentNames(given []*argument) []string {
 		names = append(names, name)
 	}
 	return names
+}
+
+// classNameAmong gives the name of the first class given for a parameter, or "".
+func classNameAmong(given []*argument) string {
+	for _, arg := range given {
+		if arg.class != nil {
+			return arg.class.Name
+		}
+	}
+	return ""
+}
+
+// nameOfArgument gives the name of what is given for a parameter, "" if it has none; leftOut is
+// true for a class that other parameters follow.
+func nameOfArgument(arg *argument, others bool) (name string, leftOut bool) {
+	switch {
+	case arg.class != nil:
+		if others {
+			return "", true
+		}
+		return arg.class.Name, false
+	case arg.typ != nil:
+		return typeArgumentName(arg.typ), false
+	case arg.value != nil:
+		if arg.value.Kind == ValueIdentifier || arg.value.Kind == ValueInteger {
+			return arg.text, false
+		}
+	case arg.object != nil && arg.object.Name != "":
+		return arg.object.Name, false
+	case arg.objectSet != nil:
+		return arg.objectSet.Name, false
+	}
+	return "", false
+}
+
+// typeArgumentName gives the name of a type given for a parameter: the one it refers to, or the
+// type as written if it is a plain one.
+func typeArgumentName(t *Type) string {
+	if t.Kind == KindReference {
+		if t.argumentsStart < 0 && t.Tag == nil {
+			return t.ReferenceName
+		}
+		return ""
+	}
+	if t.Tag == nil && len(*t.parsedComponents) == 0 && t.ElementType == nil && len(t.NamedNumbers) == 0 {
+		return t.String()
+	}
+	return ""
+}
+
+// isPlainName reports whether a name is made of letters, digits, hyphens and spaces only.
+func isPlainName(name string) bool {
+	plain := name != ""
+	for _, unit := range utf16.Encode([]rune(name)) {
+		plain = plain && (isLetterOrDigitUnit(unit) || unit == '-' || unit == ' ')
+	}
+	return plain
 }
 
 // wellKnownRoot gives the X.660 A.2 names of the root arcs; -1 for another name.

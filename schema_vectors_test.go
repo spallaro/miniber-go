@@ -28,74 +28,108 @@ func TestSchemaVectors(t *testing.T) {
 	text := strings.TrimRight(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
 	lines := strings.Split(text, "\n")
 	cases, compared := 0, 0
-	var schema *Schema
+	vectors := &schemaVectors{lines: lines}
 	for i := 0; i < len(lines); i++ {
-		line := lines[i]
-		if !strings.HasPrefix(line, "> ") {
+		if !strings.HasPrefix(lines[i], "> ") {
 			continue
 		}
-		var actual []string
 		start := i
-		switch {
-		case strings.HasPrefix(line, "> schema "):
-			schema, actual = schemaCase(func() ([]string, error) { return sources(line[9:]) })
-		case line == "> text":
-			var module strings.Builder
-			for ; i+1 < len(lines) && strings.HasPrefix(lines[i+1], "|"); i++ {
-				module.WriteString(strings.TrimPrefix(strings.TrimPrefix(lines[i+1], "|"), " "))
-				module.WriteString("\n")
-			}
-			schema, actual = schemaCase(func() ([]string, error) { return []string{module.String()}, nil })
-		case strings.HasPrefix(line, "> decode "), strings.HasPrefix(line, "> file "):
-			parts := strings.Split(line, " ")
-			var data []byte
-			if parts[1] == "file" {
-				if data, err = os.ReadFile(filepath.Join("testdata", parts[4])); err != nil {
-					t.Fatal(err)
-				}
-			} else if data, err = hex.DecodeString(strings.Join(parts[4:], "")); err != nil {
-				t.Fatalf("line %d: %v", i+1, err)
-			}
-			actual = decodeSchemaCase(schema, vectorOptions(parts[2]), vectorLimit(parts[2], "depth="),
-				vectorLimit(parts[2], "nodes="), parts[3], data, parts[1] != "file")
-		case strings.HasPrefix(line, "> json "), strings.HasPrefix(line, "> xml "):
-			parts := strings.Split(line, " ")
-			text := ""
-			if len(parts) > 4 {
-				text = strings.Join(parts[4:], " ")
-			}
-			actual = textCase(schema, parts[1] == "json", vectorOptions(parts[2]), parts[3], text)
-		default:
+		actual, last, found := vectors.run(t, i)
+		if !found {
 			continue
 		}
+		i = last
 		cases++
-		// What the file expects of the case: the lines up to the next case or comment.
-		var expected []string
-		for k := i + 1; k < len(lines) && !strings.HasPrefix(lines[k], "> ") && !strings.HasPrefix(lines[k], "#"); k++ {
-			expected = append(expected, lines[k])
-		}
-		for k := 0; k < len(expected) || k < len(actual); k++ {
-			var want, got string
-			if k < len(expected) {
-				want = expected[k]
-			} else {
-				want = "(nothing)"
-			}
-			if k < len(actual) {
-				got = actual[k]
-			} else {
-				got = "(nothing)"
-			}
-			compared++
-			if want != got {
-				t.Fatalf("line %d, case %q (line %d):\n got: %s\nwant: %s", i+2+k, lines[start], start+1, got, want)
-			}
-		}
+		compared += vectors.compare(t, start, i, actual)
 	}
 	if cases < 200 {
 		t.Fatalf("only %d cases were read", cases)
 	}
 	t.Logf("%d cases, %d lines compared", cases, compared)
+}
+
+// schemaVectors is a run of the schema vectors: the lines of the file, and the schema of the last
+// case that gave one.
+type schemaVectors struct {
+	lines  []string
+	schema *Schema
+}
+
+// run runs the case at the line of the index. It gives what the case gives, the index of the
+// last line of the case itself, and whether the line is a case.
+func (v *schemaVectors) run(t *testing.T, i int) ([]string, int, bool) {
+	t.Helper()
+	lines, line := v.lines, v.lines[i]
+	var actual []string
+	switch {
+	case strings.HasPrefix(line, "> schema "):
+		v.schema, actual = schemaCase(func() ([]string, error) { return sources(line[9:]) })
+	case line == "> text":
+		var module strings.Builder
+		for ; i+1 < len(lines) && strings.HasPrefix(lines[i+1], "|"); i++ {
+			module.WriteString(strings.TrimPrefix(strings.TrimPrefix(lines[i+1], "|"), " "))
+			module.WriteString("\n")
+		}
+		v.schema, actual = schemaCase(func() ([]string, error) { return []string{module.String()}, nil })
+	case strings.HasPrefix(line, "> decode "), strings.HasPrefix(line, "> file "):
+		actual = v.decode(t, i)
+	case strings.HasPrefix(line, "> json "), strings.HasPrefix(line, "> xml "):
+		parts := strings.Split(line, " ")
+		text := ""
+		if len(parts) > 4 {
+			text = strings.Join(parts[4:], " ")
+		}
+		actual = textCase(v.schema, parts[1] == "json", vectorOptions(parts[2]), parts[3], text)
+	default:
+		return nil, i, false
+	}
+	return actual, i, true
+}
+
+// decode runs a case that decodes data: those of the line, or those of a file.
+func (v *schemaVectors) decode(t *testing.T, i int) []string {
+	t.Helper()
+	parts := strings.Split(v.lines[i], " ")
+	var data []byte
+	var err error
+	if parts[1] == "file" {
+		if data, err = os.ReadFile(filepath.Join("testdata", parts[4])); err != nil {
+			t.Fatal(err)
+		}
+	} else if data, err = hex.DecodeString(strings.Join(parts[4:], "")); err != nil {
+		t.Fatalf("line %d: %v", i+1, err)
+	}
+	return decodeSchemaCase(v.schema, vectorOptions(parts[2]), vectorLimit(parts[2], "depth="),
+		vectorLimit(parts[2], "nodes="), parts[3], data, parts[1] != "file")
+}
+
+// compare compares what the case that starts at start and ends at end gave with what the file
+// expects of it, and gives the number of lines compared.
+func (v *schemaVectors) compare(t *testing.T, start, end int, actual []string) int {
+	t.Helper()
+	lines := v.lines
+	// What the file expects of the case: the lines up to the next case or comment.
+	var expected []string
+	for k := end + 1; k < len(lines) && !strings.HasPrefix(lines[k], "> ") && !strings.HasPrefix(lines[k], "#"); k++ {
+		expected = append(expected, lines[k])
+	}
+	compared := 0
+	for k := 0; k < len(expected) || k < len(actual); k++ {
+		want, got := lineOrNothing(expected, k), lineOrNothing(actual, k)
+		compared++
+		if want != got {
+			t.Fatalf("line %d, case %q (line %d):\n got: %s\nwant: %s", end+2+k, lines[start], start+1, got, want)
+		}
+	}
+	return compared
+}
+
+// lineOrNothing gives the line of the index, or "(nothing)" when the lines end before it.
+func lineOrNothing(lines []string, index int) string {
+	if index < len(lines) {
+		return lines[index]
+	}
+	return "(nothing)"
 }
 
 // sources gives the texts of files and folders of modules, relative to testdata; a folder stands
@@ -354,6 +388,22 @@ func dumpModule(module *Module, output []string) []string {
 		output = append(output, fmt.Sprintf("  type %s ::= %s", name, describeType(t)))
 		output = inside(t, 2, output)
 	}
+	output = dumpValues(module, output)
+	output = dumpClasses(module, output)
+	for _, name := range sorted(module.objects.keys) {
+		o := module.objects.at(name)
+		output = append(output, fmt.Sprintf("  object %s %s ::= %v", name, o.Class.Name, o))
+	}
+	for _, name := range sorted(module.objectSets.keys) {
+		set := module.objectSets.at(name)
+		output = append(output, fmt.Sprintf("  set %s %s ::= %v | objects=%d extensible=%s",
+			name, set.Class.Name, set, len(set.Objects), flag(set.IsExtensible)))
+	}
+	return output
+}
+
+// dumpValues adds the values of a module.
+func dumpValues(module *Module, output []string) []string {
 	for _, name := range sorted(module.values.keys) {
 		value := module.values.at(name)
 		number := "-"
@@ -363,6 +413,11 @@ func dumpModule(module *Module, output []string) []string {
 		output = append(output, fmt.Sprintf("  value %v | %v number=%s oid=%s elements=%d",
 			value, value.Value.Kind, number, orDash(value.Value.ObjectIdentifier), len(value.Value.Elements)))
 	}
+	return output
+}
+
+// dumpClasses adds the classes of a module, with their fields and their syntax.
+func dumpClasses(module *Module, output []string) []string {
 	for _, name := range sorted(module.classes.keys) {
 		c := module.classes.at(name)
 		output = append(output, fmt.Sprintf("  class %s ::= %v", name, c))
@@ -383,20 +438,40 @@ func dumpModule(module *Module, output []string) []string {
 			output = append(output, "    syntax "+strings.Join(items, " "))
 		}
 	}
-	for _, name := range sorted(module.objects.keys) {
-		o := module.objects.at(name)
-		output = append(output, fmt.Sprintf("  object %s %s ::= %v", name, o.Class.Name, o))
-	}
-	for _, name := range sorted(module.objectSets.keys) {
-		set := module.objectSets.at(name)
-		output = append(output, fmt.Sprintf("  set %s %s ::= %v | objects=%d extensible=%s",
-			name, set.Class.Name, set, len(set.Objects), flag(set.IsExtensible)))
-	}
 	return output
 }
 
 func describeType(t *Type) string {
-	text := fmt.Sprintf("%v | %v", t, t.Kind)
+	text := fmt.Sprintf("%v | %v", t, t.Kind) + describeTagging(t)
+	if t.IsExtensible {
+		text += " extensible"
+	}
+	if t.Constraint != "" {
+		text += " constraint=" + t.Constraint
+	}
+	if t.DefinedBy != "" {
+		text += " definedBy=" + t.DefinedBy
+	}
+	text += describeReference(t) + describeClassUse(t)
+	if t.Contained != nil {
+		text += " contained=" + t.Contained.String()
+	}
+	if t.ElementName != "" {
+		text += " elementName=" + t.ElementName
+	}
+	if len(t.NamedNumbers) > 0 {
+		names := make([]string, len(t.NamedNumbers))
+		for i, n := range t.NamedNumbers {
+			names[i] = n.String()
+		}
+		text += " named=" + strings.Join(names, ",")
+	}
+	return text
+}
+
+// describeTagging gives the universal type and the tag of a type, where it has them.
+func describeTagging(t *Type) string {
+	text := ""
 	if t.UniversalType != NoUniversalType {
 		text += fmt.Sprintf(" universal=%v", t.UniversalType)
 	}
@@ -407,15 +482,12 @@ func describeType(t *Type) string {
 		}
 		text += fmt.Sprintf(" tag=%v %s", *t.Tag, mode)
 	}
-	if t.IsExtensible {
-		text += " extensible"
-	}
-	if t.Constraint != "" {
-		text += " constraint=" + t.Constraint
-	}
-	if t.DefinedBy != "" {
-		text += " definedBy=" + t.DefinedBy
-	}
+	return text
+}
+
+// describeReference gives the name a type refers to and the type found for it, where it has them.
+func describeReference(t *Type) string {
+	text := ""
 	if t.ReferenceName != "" {
 		text += fmt.Sprintf(" reference=%s.%s", orDash(t.ReferenceModule), t.ReferenceName)
 	}
@@ -429,6 +501,12 @@ func describeType(t *Type) string {
 			text += " target=" + t.Target.Name
 		}
 	}
+	return text
+}
+
+// describeClassUse gives the field of a class and the object set of a type, where it has them.
+func describeClassUse(t *Type) string {
+	text := ""
 	if t.ClassField != nil {
 		text += " field=" + t.ClassField.Name
 	}
@@ -438,19 +516,6 @@ func describeType(t *Type) string {
 		} else {
 			text += " set=" + t.ObjectSet.String()
 		}
-	}
-	if t.Contained != nil {
-		text += " contained=" + t.Contained.String()
-	}
-	if t.ElementName != "" {
-		text += " elementName=" + t.ElementName
-	}
-	if len(t.NamedNumbers) > 0 {
-		names := make([]string, len(t.NamedNumbers))
-		for i, n := range t.NamedNumbers {
-			names[i] = n.String()
-		}
-		text += " named=" + strings.Join(names, ",")
 	}
 	return text
 }

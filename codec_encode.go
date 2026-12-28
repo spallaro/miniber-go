@@ -103,31 +103,30 @@ func toBitString(t *Type, value any, path string) BitString {
 	case []byte:
 		return BitString{Bytes: given}
 	case []string:
-		// Named bits: the bits set, without zero bits at the end (X.690 11.2.2).
-		length := 0
-		positions := make([]int, 0, len(given))
-		for _, name := range given {
-			var named *NamedNumber
-			for _, n := range t.NamedNumbers {
-				if n.Name == name {
-					named = n
-					break
-				}
-			}
-			if named == nil || named.Number == nil || named.Number.Sign() < 0 || named.Number.Cmp(big.NewInt(math.MaxInt32)) > 0 {
-				panic(&ValueError{msg: fmt.Sprintf("%s: %s is not a named bit of %v.", path, shortText(name), t)})
-			}
-			position := int(named.Number.Int64())
-			positions = append(positions, position)
-			length = max(length, position+1)
-		}
-		octets := make([]byte, (length+7)>>3)
-		for _, p := range positions {
-			octets[p>>3] |= 0x80 >> (p % 8)
-		}
-		return BitString{octets, len(octets)*8 - length}
+		return bitsNamed(t, given, path)
 	}
 	panic(expected(path, "BitString, []byte or names of bits", value))
+}
+
+// bitsNamed gives the BIT STRING of the named bits: the bits set, without zero bits at the end
+// (X.690 11.2.2).
+func bitsNamed(t *Type, names []string, path string) BitString {
+	length := 0
+	positions := make([]int, 0, len(names))
+	for _, name := range names {
+		named := numberNamed(t, name)
+		if named == nil || named.Number == nil || named.Number.Sign() < 0 || named.Number.Cmp(big.NewInt(math.MaxInt32)) > 0 {
+			panic(&ValueError{msg: fmt.Sprintf("%s: %s is not a named bit of %v.", path, shortText(name), t)})
+		}
+		position := int(named.Number.Int64())
+		positions = append(positions, position)
+		length = max(length, position+1)
+	}
+	octets := make([]byte, (length+7)>>3)
+	for _, p := range positions {
+		octets[p>>3] |= 0x80 >> (p % 8)
+	}
+	return BitString{octets, len(octets)*8 - length}
 }
 
 // withoutTrailingZeroBits: X.690 11.2.2, a BIT STRING with named bits is written without zero bits
@@ -352,16 +351,23 @@ func (b *valueBuilder) build(position *Type, value any, path string) *Node {
 	} else {
 		body = b.body(t, position, value, path)
 	}
-	// Innermost tag first: an outer IMPLICIT tag replaces an inner one.
+	return tagged(body, layers, path)
+}
+
+// tagged gives a node with the tags of its position and of the references behind it. Innermost
+// tag first: an outer IMPLICIT tag replaces an inner one.
+func tagged(body *Node, layers []*Type, path string) *Node {
 	for i := len(layers) - 1; i >= 0; i-- {
-		if layer := layers[i]; layer.Tag != nil {
-			if layer.TagMode == ExplicitMode {
-				body = body.Explicit(*layer.Tag)
-			} else {
-				body = body.Implicit(*layer.Tag)
-			}
-			guardBuild(path, body)
+		layer := layers[i]
+		if layer.Tag == nil {
+			continue
 		}
+		if layer.TagMode == ExplicitMode {
+			body = body.Explicit(*layer.Tag)
+		} else {
+			body = body.Implicit(*layer.Tag)
+		}
+		guardBuild(path, body)
 	}
 	return body
 }
@@ -407,108 +413,134 @@ func (b *valueBuilder) body(t, position *Type, value any, path string) *Node {
 	case KindBitString:
 		return guardBuild(path, NewBitString(withoutTrailingZeroBits(t, position, toBitString(t, value, path))))
 	case KindOctetString:
-		if given, ok := value.([]byte); ok {
-			return NewOctetString(given)
-		}
-		if value != nil && b.containedLevels < maxContainedDepth {
-			if contained := containedOf(position); contained != nil && tableOf(contained) == nil {
-				// OCTET STRING (CONTAINING Type), given the value: its DER encoding. A type can be
-				// the contents of itself: after the levels decoding reads, the octets must be given.
-				b.containedLevels++
-				defer func() { b.containedLevels-- }()
-				return NewOctetString(b.encoded(contained, value, path))
-			}
-		}
-		panic(expected(path, "[]byte", value))
+		return b.octetString(position, value, path)
 	case KindObjectIdentifier:
-		given, ok := value.(string)
-		if !ok {
-			panic(expected(path, "string (dotted OBJECT IDENTIFIER)", value))
-		}
-		return guardBuild(path, NewObjectIdentifier(given))
+		return guardBuild(path, NewObjectIdentifier(textGiven(value, path, "string (dotted OBJECT IDENTIFIER)")))
 	case KindRelativeOID:
-		given, ok := value.(string)
-		if !ok {
-			panic(expected(path, "string (dotted RELATIVE-OID)", value))
-		}
-		return guardBuild(path, NewRelativeOID(given))
+		return guardBuild(path, NewRelativeOID(textGiven(value, path, "string (dotted RELATIVE-OID)")))
 	case KindCharacterString:
-		given, ok := value.(string)
-		if !ok {
-			panic(expected(path, "string", value))
-		}
-		return guardBuild(path, NewString(t.UniversalType, given))
+		return guardBuild(path, NewString(t.UniversalType, textGiven(value, path, "string")))
 	case KindTime:
-		switch given := value.(type) {
-		case time.Time:
-			if t.UniversalType == TypeUTCTime {
-				return guardBuild(path, NewUTCTime(given))
-			}
-			if t.UniversalType == TypeGeneralizedTime {
-				return guardBuild(path, NewGeneralizedTime(given))
-			}
-		case string:
-			// As written: UTCTime and GeneralizedTime text, or DATE, TIME-OF-DAY... values.
-			contents, err := stringContents(TypeVisibleString, given)
-			if err != nil {
-				panic(&ValueError{msg: path + ": " + err.Error()})
-			}
-			return guardBuild(path, NewNode(UniversalTag(t.UniversalType), contents))
-		}
-		panic(expected(path, "time.Time", value))
+		return timeNode(t, value, path)
 	case KindSequence, KindSet:
 		return b.constructed(t, value, path)
 	case KindSequenceOf, KindSetOf:
-		items, ok := listOf(value)
-		if !ok {
-			panic(expected(path, "a slice of values", value))
-		}
-		nodes := make([]*Node, 0, len(items))
-		for i, item := range items {
-			nodes = append(nodes, b.build(t.ElementType, item, fmt.Sprintf("%s[%d]", path, i)))
-		}
-		if t.Kind == KindSetOf {
-			return guardBuild(path, NewSetOf(nodes...))
-		}
-		return guardBuild(path, NewSequence(nodes...))
+		return b.listNode(t, value, path)
 	case KindChoice:
-		var alternative string
-		var chosen any
-		if choice, ok := value.(*Choice); ok && choice != nil {
-			alternative, chosen = choice.Alternative, choice.Value
-		} else if pairs, ok := pairsOf(value); ok && len(pairs) == 1 {
-			// A map with one entry: the alternative and its value.
-			alternative, chosen = pairs[0].name, pairs[0].value
-		} else if node, ok := value.(*Node); ok && node != nil && t.IsExtensible {
-			return node // unknown alternative kept from decoding
-		} else {
-			panic(expected(path, "*Choice", value))
-		}
-		name, ok := componentName(t, alternative)
-		if !ok {
-			name = alternative
-		}
-		c := componentNamed(t, name)
-		if c == nil {
-			panic(&ValueError{msg: fmt.Sprintf("%s: %s is not an alternative of %v.", path, shortText(alternative), t)})
-		}
-		return b.build(c.Type, chosen, path+"."+c.Name)
-	}
-	// A number for a REAL; a node or its encoding are still accepted.
-	if t.Kind == KindReal {
-		switch given := value.(type) {
-		case float64:
-			return NewReal(given)
-		case float32:
-			return NewReal(float64(given))
-		}
-		if number, ok := integerKey(value); ok {
-			asFloat, _ := new(big.Float).SetInt(number).Float64()
-			return NewReal(asFloat)
+		return b.choiceNode(t, value, path)
+	case KindReal:
+		// A number for a REAL; a node or its encoding are still accepted.
+		if node := realNode(value); node != nil {
+			return node
 		}
 	}
 	// ANY, open types, REAL, EXTERNAL...: a node already built, or its encoding.
 	return rawNode(value, path, fmt.Sprintf("%v has no typed representation", t))
+}
+
+// textGiven gives the string given for a value; what says what is expected, if it is not one.
+func textGiven(value any, path, what string) string {
+	given, ok := value.(string)
+	if !ok {
+		panic(expected(path, what, value))
+	}
+	return given
+}
+
+// octetString builds an OCTET STRING from its bytes or, with a contents constraint, from the value
+// encoded in it.
+func (b *valueBuilder) octetString(position *Type, value any, path string) *Node {
+	if given, ok := value.([]byte); ok {
+		return NewOctetString(given)
+	}
+	if value != nil && b.containedLevels < maxContainedDepth {
+		if contained := containedOf(position); contained != nil && tableOf(contained) == nil {
+			// OCTET STRING (CONTAINING Type), given the value: its DER encoding. A type can be
+			// the contents of itself: after the levels decoding reads, the octets must be given.
+			b.containedLevels++
+			defer func() { b.containedLevels-- }()
+			return NewOctetString(b.encoded(contained, value, path))
+		}
+	}
+	panic(expected(path, "[]byte", value))
+}
+
+// timeNode builds a time from a time.Time or from its text.
+func timeNode(t *Type, value any, path string) *Node {
+	switch given := value.(type) {
+	case time.Time:
+		if t.UniversalType == TypeUTCTime {
+			return guardBuild(path, NewUTCTime(given))
+		}
+		if t.UniversalType == TypeGeneralizedTime {
+			return guardBuild(path, NewGeneralizedTime(given))
+		}
+	case string:
+		// As written: UTCTime and GeneralizedTime text, or DATE, TIME-OF-DAY... values.
+		contents, err := stringContents(TypeVisibleString, given)
+		if err != nil {
+			panic(&ValueError{msg: path + ": " + err.Error()})
+		}
+		return guardBuild(path, NewNode(UniversalTag(t.UniversalType), contents))
+	}
+	panic(expected(path, "time.Time", value))
+}
+
+// listNode builds a SEQUENCE OF or SET OF from a slice of values.
+func (b *valueBuilder) listNode(t *Type, value any, path string) *Node {
+	items, ok := listOf(value)
+	if !ok {
+		panic(expected(path, "a slice of values", value))
+	}
+	nodes := make([]*Node, 0, len(items))
+	for i, item := range items {
+		nodes = append(nodes, b.build(t.ElementType, item, fmt.Sprintf("%s[%d]", path, i)))
+	}
+	if t.Kind == KindSetOf {
+		return guardBuild(path, NewSetOf(nodes...))
+	}
+	return guardBuild(path, NewSequence(nodes...))
+}
+
+// choiceNode builds a CHOICE from a *Choice or a map with one entry; a node given for an
+// extensible type is an unknown alternative.
+func (b *valueBuilder) choiceNode(t *Type, value any, path string) *Node {
+	var alternative string
+	var chosen any
+	if choice, ok := value.(*Choice); ok && choice != nil {
+		alternative, chosen = choice.Alternative, choice.Value
+	} else if pairs, ok := pairsOf(value); ok && len(pairs) == 1 {
+		// A map with one entry: the alternative and its value.
+		alternative, chosen = pairs[0].name, pairs[0].value
+	} else if node, ok := value.(*Node); ok && node != nil && t.IsExtensible {
+		return node // unknown alternative kept from decoding
+	} else {
+		panic(expected(path, "*Choice", value))
+	}
+	name, ok := componentName(t, alternative)
+	if !ok {
+		name = alternative
+	}
+	c := componentNamed(t, name)
+	if c == nil {
+		panic(&ValueError{msg: fmt.Sprintf("%s: %s is not an alternative of %v.", path, shortText(alternative), t)})
+	}
+	return b.build(c.Type, chosen, path+"."+c.Name)
+}
+
+// realNode builds a REAL from a number; nil if the value is not a number.
+func realNode(value any) *Node {
+	switch given := value.(type) {
+	case float64:
+		return NewReal(given)
+	case float32:
+		return NewReal(float64(given))
+	}
+	if number, ok := integerKey(value); ok {
+		asFloat, _ := new(big.Float).SetInt(number).Float64()
+		return NewReal(asFloat)
+	}
+	return nil
 }
 
 // encoded gives the DER encoding of a value of a type.
@@ -567,30 +599,48 @@ func (b *valueBuilder) buildComponents(t *Type, values map[string]any, path stri
 	for _, c := range t.Components {
 		v, given := values[c.Name]
 		definition := c.Type.Resolve()
-		if !given || isNothing(v) && c.CanBeAbsent() && (definition == nil || definition.Kind != KindNull) {
+		if isNotGiven(c, definition, v, given) {
 			if !c.CanBeAbsent() {
 				panic(&ValueError{msg: fmt.Sprintf("%s: component %s is missing.", path, c.Name)})
 			}
 			continue
 		}
 		// X.690 11.5: a value equal to the DEFAULT is not encoded.
-		if c.DefaultValue != nil {
-			simple, _ := defaultValueOf(definition, c.DefaultValue)
-			if sameValue(simple, normalize(definition, v), hasNamedBits(c.Type)) {
-				continue
-			}
+		if givenIsDefault(c, definition, v) {
+			continue
 		}
 		inner := path + "." + c.Name
 		built := b.build(c.Type, b.withTable(c, v, inner), inner)
-		if c.DefaultValue != nil {
-			given, isTime := timeGiven(definition, v)
-			if isTheDefault(b.schema, c, built, given, isTime) {
-				continue
-			}
+		if b.builtIsDefault(c, definition, v, built) {
+			continue
 		}
 		nodes = append(nodes, built)
 	}
 	return nodes
+}
+
+// isNotGiven reports a component without a value: none given, or nothing given for a component
+// that can be absent and is not a NULL.
+func isNotGiven(c *Component, definition *Type, value any, given bool) bool {
+	return !given || isNothing(value) && c.CanBeAbsent() && (definition == nil || definition.Kind != KindNull)
+}
+
+// givenIsDefault reports a simple value that is the DEFAULT of its component.
+func givenIsDefault(c *Component, definition *Type, value any) bool {
+	if c.DefaultValue == nil {
+		return false
+	}
+	simple, _ := defaultValueOf(definition, c.DefaultValue)
+	return sameValue(simple, normalize(definition, value), hasNamedBits(c.Type))
+}
+
+// builtIsDefault reports a value that, once built, is written as the DEFAULT of its component is.
+func (b *valueBuilder) builtIsDefault(c *Component, definition *Type, value any, built *Node) bool {
+	if c.DefaultValue == nil {
+		return false
+	}
+	given, isTime := timeGiven(definition, value)
+	return isTheDefault(b.schema, c, built, given, isTime)
 }
 
 // timeGiven gives the time a value given for a UTCTime or GeneralizedTime is, to compare with the
@@ -622,40 +672,48 @@ func (b *valueBuilder) withTable(c *Component, value any, path string) any {
 	if definition == nil {
 		return value
 	}
-	found := func(open *Type) *Type {
-		if open == nil {
-			return nil
-		}
-		t, _ := typeFromTable(open, func(reference *atReference) identified { return identifyIn(b.building, reference) })
-		return t
-	}
 	switch definition.Kind {
 	case KindOpenType:
-		if t := found(tableOf(c.Type)); t != nil {
+		if t := b.tableType(tableOf(c.Type)); t != nil {
 			return b.build(t, value, path)
 		}
 	case KindOctetString:
-		if contained := found(tableOf(containedOf(c.Type))); contained != nil {
+		if contained := b.tableType(tableOf(containedOf(c.Type))); contained != nil {
 			return b.encoded(contained, value, path)
 		}
 	case KindSequenceOf, KindSetOf:
-		items, ok := listOf(value)
-		if !ok {
-			return value
-		}
-		itemType := found(tableOf(definition.ElementType))
-		if itemType == nil {
-			return value
-		}
-		built := make([]any, 0, len(items))
-		for i, item := range items {
-			if isEncoded(item) {
-				built = append(built, item)
-			} else {
-				built = append(built, b.build(itemType, item, fmt.Sprintf("%s[%d]", path, i)))
-			}
-		}
-		return built
+		return b.itemsWithTable(definition, value, path)
 	}
 	return value
+}
+
+// tableType gives the type the object set of an open type gives, for the values being built.
+func (b *valueBuilder) tableType(open *Type) *Type {
+	if open == nil {
+		return nil
+	}
+	t, _ := typeFromTable(open, func(reference *atReference) identified { return identifyIn(b.building, reference) })
+	return t
+}
+
+// itemsWithTable gives the items of a SEQUENCE OF or SET OF, built with the type the object set
+// gives; the value as it is, if it gives none.
+func (b *valueBuilder) itemsWithTable(definition *Type, value any, path string) any {
+	items, ok := listOf(value)
+	if !ok {
+		return value
+	}
+	itemType := b.tableType(tableOf(definition.ElementType))
+	if itemType == nil {
+		return value
+	}
+	built := make([]any, 0, len(items))
+	for i, item := range items {
+		if isEncoded(item) {
+			built = append(built, item)
+		} else {
+			built = append(built, b.build(itemType, item, fmt.Sprintf("%s[%d]", path, i)))
+		}
+	}
+	return built
 }

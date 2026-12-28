@@ -238,6 +238,43 @@ func TestJSONAndXML(t *testing.T) {
 }
 
 func TestTypesThatAreNotStructs(t *testing.T) {
+	identifiersAndNumbersAreEncoded(t)
+	smallNumbersAndNullAreEncoded(t)
+	country, err := CountryCodec.Encode(CountryFr, miniber.DER)
+	if err != nil || hexOf(country) != "0A0101" {
+		t.Fatalf("got %s (%v)", hexOf(country), err)
+	}
+	if back, err := CountryCodec.Decode(country, 0); err != nil || back != CountryFr || back.String() != "fr" {
+		t.Fatalf("got %v (%v)", back, err)
+	}
+	flags, err := DemoFlagsCodec.Decode([]byte{3, 2, 5, 0xA0}, 0)
+	if err != nil || !flags.Bit(DemoFlagsRead) || flags.Bit(DemoFlagsWrite) || !flags.Bit(DemoFlagsExec) {
+		t.Fatalf("got %v (%v)", flags, err)
+	}
+	many, err := ManyCodec.Encode(Many{big.NewInt(3), big.NewInt(1)}, miniber.DER)
+	if err != nil || hexOf(many) != "3106020101020103" {
+		t.Fatalf("got %s (%v)", hexOf(many), err)
+	}
+}
+
+// smallNumbersAndNullAreEncoded checks an INTEGER that fits a Go integer, and a NULL.
+func smallNumbersAndNullAreEncoded(t *testing.T) {
+	t.Helper()
+	small, err := SmallCodec.Encode(ShopVersion, miniber.DER)
+	if err != nil || hexOf(small) != "020103" {
+		t.Fatalf("got %s (%v)", hexOf(small), err)
+	}
+	if data, err := NothingCodec.Encode(Nothing{}, miniber.DER); err != nil || hexOf(data) != "0500" {
+		t.Fatalf("got %s (%v)", hexOf(data), err)
+	}
+	if _, err := NothingCodec.Decode([]byte{5, 0}, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// identifiersAndNumbersAreEncoded checks a SEQUENCE OF OBJECT IDENTIFIER and an INTEGER of any size.
+func identifiersAndNumbersAreEncoded(t *testing.T) {
+	t.Helper()
 	ids, err := IdsCodec.Encode(Ids{"1.2.3", IdShop}, miniber.DER)
 	if err != nil || hexOf(ids) != "300806022A0306022A03" {
 		t.Fatalf("got %s (%v)", hexOf(ids), err)
@@ -254,31 +291,6 @@ func TestTypesThatAreNotStructs(t *testing.T) {
 	}
 	if _, err := SerialCodec.Encode(nil, miniber.DER); err == nil {
 		t.Fatal("a nil *big.Int was encoded")
-	}
-	small, err := SmallCodec.Encode(ShopVersion, miniber.DER)
-	if err != nil || hexOf(small) != "020103" {
-		t.Fatalf("got %s (%v)", hexOf(small), err)
-	}
-	if data, err := NothingCodec.Encode(Nothing{}, miniber.DER); err != nil || hexOf(data) != "0500" {
-		t.Fatalf("got %s (%v)", hexOf(data), err)
-	}
-	if _, err := NothingCodec.Decode([]byte{5, 0}, 0); err != nil {
-		t.Fatal(err)
-	}
-	country, err := CountryCodec.Encode(CountryFr, miniber.DER)
-	if err != nil || hexOf(country) != "0A0101" {
-		t.Fatalf("got %s (%v)", hexOf(country), err)
-	}
-	if back, err := CountryCodec.Decode(country, 0); err != nil || back != CountryFr || back.String() != "fr" {
-		t.Fatalf("got %v (%v)", back, err)
-	}
-	flags, err := DemoFlagsCodec.Decode([]byte{3, 2, 5, 0xA0}, 0)
-	if err != nil || !flags.Bit(DemoFlagsRead) || flags.Bit(DemoFlagsWrite) || !flags.Bit(DemoFlagsExec) {
-		t.Fatalf("got %v (%v)", flags, err)
-	}
-	many, err := ManyCodec.Encode(Many{big.NewInt(3), big.NewInt(1)}, miniber.DER)
-	if err != nil || hexOf(many) != "3106020101020103" {
-		t.Fatalf("got %s (%v)", hexOf(many), err)
 	}
 }
 
@@ -311,22 +323,7 @@ func TestParameterizedTypes(t *testing.T) {
 }
 
 func TestValuesDecodedWithTheTypeFound(t *testing.T) {
-	// OCTET STRING (CONTAINING Line): the bytes, and the Line in them.
-	line, _ := LineCodec.Encode(Line{Item: "pen", Quantity: ptr(int64(2))}, miniber.DER)
-	data, err := EnvelopeCodec.Encode(Envelope{Inner: line}, miniber.DER)
-	if err != nil {
-		t.Fatal(err)
-	}
-	envelope, err := EnvelopeCodec.Decode(data, 0)
-	if err != nil || !bytes.Equal(envelope.Inner, line) || envelope.InnerDecoded == nil || envelope.InnerDecoded.Item != "pen" || *envelope.InnerDecoded.Quantity != 2 {
-		t.Fatalf("got %+v (%v)", envelope, err)
-	}
-	// What was decoded is not used to encode.
-	envelope.InnerDecoded.Item = "other"
-	if again, err := EnvelopeCodec.Encode(envelope, miniber.DER); err != nil || !bytes.Equal(again, data) {
-		t.Fatalf("got %s (%v)", hexOf(again), err)
-	}
-
+	containedValueIsDecoded(t)
 	// A type the object set gives: the node, and the element decoded with that type.
 	one, err := OneCodec.Decode([]byte{0x30, 0x09, 0x06, 0x03, 0x2A, 0x03, 0x01, 0x0C, 0x02, 0x68, 0x69}, 0)
 	if err != nil || one.Type != "1.2.3.1" || one.Value == nil || one.ValueDecoded == nil {
@@ -346,6 +343,12 @@ func TestValuesDecodedWithTheTypeFound(t *testing.T) {
 	if err != nil || hexOf(again) != "300D06032A03023106020128020129" {
 		t.Fatalf("got %s (%v)", hexOf(again), err)
 	}
+	valuesOfNoKnownTypeAreNodes(t)
+}
+
+// valuesOfNoKnownTypeAreNodes checks an open type the object set has no type for, and an ENUMERATED that is contained.
+func valuesOfNoKnownTypeAreNodes(t *testing.T) {
+	t.Helper()
 	// Of a type the set doesn't have: no element.
 	other, err := OneCodec.Decode([]byte{0x30, 0x08, 0x06, 0x03, 0x2A, 0x03, 0x63, 0x01, 0x01, 0xFF}, 0)
 	if err != nil || other.Value == nil || other.ValueDecoded != nil {
@@ -357,33 +360,29 @@ func TestValuesDecodedWithTheTypeFound(t *testing.T) {
 	}
 }
 
+// containedValueIsDecoded checks the value an OCTET STRING contains, decoded beside its octets.
+func containedValueIsDecoded(t *testing.T) {
+	t.Helper()
+	// OCTET STRING (CONTAINING Line): the bytes, and the Line in them.
+	line, _ := LineCodec.Encode(Line{Item: "pen", Quantity: ptr(int64(2))}, miniber.DER)
+	data, err := EnvelopeCodec.Encode(Envelope{Inner: line}, miniber.DER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := EnvelopeCodec.Decode(data, 0)
+	if err != nil || !bytes.Equal(envelope.Inner, line) || envelope.InnerDecoded == nil || envelope.InnerDecoded.Item != "pen" || *envelope.InnerDecoded.Quantity != 2 {
+		t.Fatalf("got %+v (%v)", envelope, err)
+	}
+	// What was decoded is not used to encode.
+	envelope.InnerDecoded.Item = "other"
+	if again, err := EnvelopeCodec.Encode(envelope, miniber.DER); err != nil || !bytes.Equal(again, data) {
+		t.Fatalf("got %s (%v)", hexOf(again), err)
+	}
+}
+
 func TestTheOtherTypes(t *testing.T) {
-	times := Times{
-		U: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), G: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
-		D: ptr("2026-01-02"), T: ptr("03:04:05"),
-	}
-	data, err := TimesCodec.Encode(times, miniber.DER)
-	if err != nil {
-		t.Fatal(err)
-	}
-	back, err := TimesCodec.Decode(data, 0)
-	if err != nil || !back.U.Equal(times.U) || !back.G.Equal(times.G) || *back.D != "2026-01-02" || *back.T != "03:04:05" || back.Dt != nil {
-		t.Fatalf("got %+v (%v)", back, err)
-	}
-	misc := Misc{
-		Level: LevelHigh, Real: ptr(-2.5), Oid: ptr("1.2.840"), Rel: ptr("5.6"), Data: []byte{}, Nothing: &struct{}{},
-		Pick: &Pick{S: ptr("x")},
-	}
-	data, err = MiscCodec.Encode(misc, miniber.DER)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, err := MiscCodec.Decode(data, 0); err != nil || !reflect.DeepEqual(got, misc) {
-		t.Fatalf("got %+v (%v)", got, err)
-	}
-	if got, err := MiscCodec.Decode([]byte{0x30, 0x03, 0x0A, 0x01, 0x00}, 0); err != nil || !reflect.DeepEqual(got, Misc{}) {
-		t.Fatalf("got %+v (%v)", got, err)
-	}
+	timesAreEncoded(t)
+	miscIsEncoded(t)
 	// A SET, in the order DER gives it; a component that must be there and is nil is missing.
 	bag, err := BagCodec.Encode(Bag{A: big.NewInt(1), B: []byte{0xAB, 0xCD}, ShipTo: ptr(false)}, miniber.DER)
 	if err != nil || hexOf(bag) != "310A0101000201018002ABCD" {
@@ -405,19 +404,57 @@ func TestTheOtherTypes(t *testing.T) {
 	}
 }
 
-// Types written by hand work as the generated ones do.
-func TestTypesWrittenByHand(t *testing.T) {
-	type line struct {
-		Item     string `miniber:"item"`
-		Quantity uint8  `miniber:"quantity"`
-		Ignored  int
+// miscIsEncoded checks a SEQUENCE of the types that are not in the other tests, with and without its values.
+func miscIsEncoded(t *testing.T) {
+	t.Helper()
+	misc := Misc{
+		Level: LevelHigh, Real: ptr(-2.5), Oid: ptr("1.2.840"), Rel: ptr("5.6"), Data: []byte{}, Nothing: &struct{}{},
+		Pick: &Pick{S: ptr("x")},
 	}
-	codec := miniber.NewCodec[line](Schema(), "Shop.Line")
-	data, err := codec.Encode(line{Item: "pen", Quantity: 200}, miniber.DER)
+	data, err := MiscCodec.Encode(misc, miniber.DER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := MiscCodec.Decode(data, 0); err != nil || !reflect.DeepEqual(got, misc) {
+		t.Fatalf("got %+v (%v)", got, err)
+	}
+	if got, err := MiscCodec.Decode([]byte{0x30, 0x03, 0x0A, 0x01, 0x00}, 0); err != nil || !reflect.DeepEqual(got, Misc{}) {
+		t.Fatalf("got %+v (%v)", got, err)
+	}
+}
+
+// timesAreEncoded checks the time types.
+func timesAreEncoded(t *testing.T) {
+	t.Helper()
+	times := Times{
+		U: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), G: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		D: ptr("2026-01-02"), T: ptr("03:04:05"),
+	}
+	data, err := TimesCodec.Encode(times, miniber.DER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := TimesCodec.Decode(data, 0)
+	if err != nil || !back.U.Equal(times.U) || !back.G.Equal(times.G) || *back.D != "2026-01-02" || *back.T != "03:04:05" || back.Dt != nil {
+		t.Fatalf("got %+v (%v)", back, err)
+	}
+}
+
+// Types written by hand work as the generated ones do.
+// writtenLine is a type written by hand for the Line of the Shop module.
+type writtenLine struct {
+	Item     string `miniber:"item"`
+	Quantity uint8  `miniber:"quantity"`
+	Ignored  int
+}
+
+func TestTypesWrittenByHand(t *testing.T) {
+	codec := miniber.NewCodec[writtenLine](Schema(), "Shop.Line")
+	data, err := codec.Encode(writtenLine{Item: "pen", Quantity: 200}, miniber.DER)
 	if err != nil || hexOf(data) != "3009800370656E810200C8" {
 		t.Fatalf("got %s (%v)", hexOf(data), err)
 	}
-	if back, err := codec.Decode(data, 0); err != nil || back != (line{Item: "pen", Quantity: 200}) {
+	if back, err := codec.Decode(data, 0); err != nil || back != (writtenLine{Item: "pen", Quantity: 200}) {
 		t.Fatalf("got %+v (%v)", back, err)
 	}
 	// A number the Go type can't hold is an error of the data.
@@ -429,6 +466,13 @@ func TestTypesWrittenByHand(t *testing.T) {
 	if _, err := miniber.NewCodec[int8](Schema(), "Shop.Small").Decode([]byte{2, 2, 0, 200}, 0); !errors.As(err, &parse) {
 		t.Fatalf("got %v", err)
 	}
+	typesThatDoNotFitAreRefused(t, data)
+	writtenTypeHasTheOtherMethods(t, codec, data)
+}
+
+// typesThatDoNotFitAreRefused checks the errors of codecs whose Go type, ASN.1 type or schema is not right.
+func typesThatDoNotFitAreRefused(t *testing.T, data []byte) {
+	t.Helper()
 	// A Go type that is not the one of the ASN.1 type, a field that is not a component, a type
 	// that is not there, no schema.
 	var failure *miniber.ValueError
@@ -442,19 +486,24 @@ func TestTypesWrittenByHand(t *testing.T) {
 	}{}, miniber.DER); !errors.As(err, &failure) || !strings.Contains(err.Error(), "other is not a component") {
 		t.Fatalf("got %v", err)
 	}
-	missing := miniber.NewCodec[line](Schema(), "Shop.Missing")
+	missing := miniber.NewCodec[writtenLine](Schema(), "Shop.Missing")
 	if _, err := missing.Decode(data, 0); err == nil {
 		t.Fatal("a type that is not there")
 	}
-	if _, err := missing.Encode(line{}, miniber.DER); err == nil {
+	if _, err := missing.Encode(writtenLine{}, miniber.DER); err == nil {
 		t.Fatal("a type that is not there")
 	}
 	if _, err := missing.Type(); err == nil {
 		t.Fatal("a type that is not there")
 	}
-	if _, err := miniber.NewCodec[line](nil, "Shop.Line").Schema(); !errors.As(err, &failure) {
+	if _, err := miniber.NewCodec[writtenLine](nil, "Shop.Line").Schema(); !errors.As(err, &failure) {
 		t.Fatalf("got %v", err)
 	}
+}
+
+// writtenTypeHasTheOtherMethods checks what a codec of a type written by hand gives besides encoding and decoding.
+func writtenTypeHasTheOtherMethods(t *testing.T, codec *miniber.Codec[writtenLine], data []byte) {
+	t.Helper()
 	if found, err := codec.Type(); err != nil || found.Name != "Line" {
 		t.Fatalf("got %v (%v)", found, err)
 	}
@@ -468,7 +517,7 @@ func TestTypesWrittenByHand(t *testing.T) {
 	if _, err := codec.FromElement(nil); err == nil {
 		t.Fatal("no element")
 	}
-	if value, err := codec.Value(line{Item: "a", Quantity: 1}); err != nil || value == nil {
+	if value, err := codec.Value(writtenLine{Item: "a", Quantity: 1}); err != nil || value == nil {
 		t.Fatalf("got %v (%v)", value, err)
 	}
 }

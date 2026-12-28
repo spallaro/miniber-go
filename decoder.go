@@ -201,64 +201,76 @@ func (r *reader) readNode(end, depth int) (*Node, error) {
 			return nil, err
 		}
 	}
-	contentsStart := r.pos
 	if r.noData {
-		// The data holds tags and lengths alone: nothing to pass over.
-		node.contents = []byte{}
-		node.noData = true
-		if r.strict {
-			// What identifier and length octets say by themselves.
-			if node.indefinite && !node.constructed {
-				return nil, parseErrorf("Indefinite length is not allowed for a primitive encoding (offset %d).", node.offset)
-			}
-			if err := checkWithoutContents(node, r.rules, &r.openIndefinite); err != nil {
-				return nil, err
-			}
-		}
-		return node, nil
+		return r.finishWithoutData(node)
 	}
 	if node.constructed && depth >= r.maxDepth && (node.indefinite || node.length > 0) {
 		return nil, limitErrorf("Maximum nesting depth (%d) exceeded (offset %d).", r.maxDepth, node.offset)
 	}
 	if node.indefinite {
-		// 8.1.3.2 a): indefinite form only for constructed encodings.
-		if !node.constructed {
-			return nil, parseErrorf("Indefinite length is not allowed for a primitive encoding (offset %d).", node.offset)
-		}
-		// 8.1.5: contents are nodes one after the other, ended by the end-of-contents octets (00 00).
-		children := &Nodes{}
-		for {
-			if r.pos >= end {
-				return nil, ErrUnexpectedEnd
-			}
-			if data[r.pos] == 0x00 && r.pos+1 < end && data[r.pos+1] == 0x00 {
-				break
-			}
-			child, err := r.readNode(end, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			children.items = append(children.items, child)
-		}
-		node.length = r.pos - contentsStart
-		node.contents = data[contentsStart:r.pos:r.pos]
-		if len(children.items) > 0 {
-			node.inner = children
-		}
-		// The end-of-contents octets.
-		r.pos += 2
-		if r.strict {
-			if err := checkContents(node, r.rules, data, r.baseOffset); err != nil {
-				return nil, err
-			}
-		}
+		return r.readIndefinite(end, depth, node)
+	}
+	return r.readDefinite(end, depth, node)
+}
+
+// finishWithoutData completes a node of data that holds tags and lengths alone.
+func (r *reader) finishWithoutData(node *Node) (*Node, error) {
+	// The data holds tags and lengths alone: nothing to pass over.
+	node.contents = []byte{}
+	node.noData = true
+	if !r.strict {
 		return node, nil
 	}
+	// What identifier and length octets say by themselves.
+	if node.indefinite && !node.constructed {
+		return nil, parseErrorf("Indefinite length is not allowed for a primitive encoding (offset %d).", node.offset)
+	}
+	if err := checkWithoutContents(node, r.rules, &r.openIndefinite); err != nil {
+		return nil, err
+	}
+	return node, nil
+}
+
+// readIndefinite reads the contents of a node of indefinite length, and its end-of-contents octets.
+func (r *reader) readIndefinite(end, depth int, node *Node) (*Node, error) {
+	data := r.data
+	contentsStart := r.pos
+	// 8.1.3.2 a): indefinite form only for constructed encodings.
+	if !node.constructed {
+		return nil, parseErrorf("Indefinite length is not allowed for a primitive encoding (offset %d).", node.offset)
+	}
+	// 8.1.5: contents are nodes one after the other, ended by the end-of-contents octets (00 00).
+	children := &Nodes{}
+	for {
+		if r.pos >= end {
+			return nil, ErrUnexpectedEnd
+		}
+		if data[r.pos] == 0x00 && r.pos+1 < end && data[r.pos+1] == 0x00 {
+			break
+		}
+		child, err := r.readNode(end, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		children.items = append(children.items, child)
+	}
+	node.length = r.pos - contentsStart
+	node.contents = data[contentsStart:r.pos:r.pos]
+	if len(children.items) > 0 {
+		node.inner = children
+	}
+	// The end-of-contents octets.
+	r.pos += 2
+	return r.checked(node)
+}
+
+// readDefinite reads the contents of a node of definite length.
+func (r *reader) readDefinite(end, depth int, node *Node) (*Node, error) {
 	if node.length > end-r.pos {
 		return nil, ErrUnexpectedEnd
 	}
 	contentsEnd := r.pos + node.length
-	node.contents = data[r.pos:contentsEnd:contentsEnd]
+	node.contents = r.data[r.pos:contentsEnd:contentsEnd]
 	if node.constructed && node.length > 0 {
 		if r.lazy {
 			// Read when the inner nodes are asked for: by the caller, or by a check of the strict
@@ -273,8 +285,13 @@ func (r *reader) readNode(end, depth int) (*Node, error) {
 		}
 	}
 	r.pos = contentsEnd
+	return r.checked(node)
+}
+
+// checked gives a complete node, after the checks of the strict rules on its contents.
+func (r *reader) checked(node *Node) (*Node, error) {
 	if r.strict {
-		if err := checkContents(node, r.rules, data, r.baseOffset); err != nil {
+		if err := checkContents(node, r.rules, r.data, r.baseOffset); err != nil {
 			return nil, err
 		}
 	}

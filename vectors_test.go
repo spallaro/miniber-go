@@ -113,33 +113,38 @@ func errorText(err error) string {
 
 func dump(nodes *Nodes, level int, values bool, output []string) []string {
 	for node := range nodes.All() {
-		var line strings.Builder
-		line.WriteString(strings.Repeat(" ", level*2))
-		fmt.Fprintf(&line, "@%d %s", node.Offset(), node.Tag())
-		if node.IsConstructed() {
-			line.WriteString(" C ")
-		} else {
-			line.WriteString(" P ")
-		}
-		fmt.Fprintf(&line, "%d", node.Length())
-		if node.IndefiniteLength() {
-			line.WriteString(" indefinite")
-		}
-		fmt.Fprintf(&line, " %s/%s [%s]", plain(node.IdentifierOctets()), plain(node.LengthOctets()), node)
-		if values {
-			line.WriteString(value(node))
-			if !node.IsConstructed() && node.Length() > 0 {
-				if inner, ok := node.TryParseSubNodes(0); ok {
-					fmt.Fprintf(&line, " sub=%d", inner.Len())
-				}
-			}
-		}
-		output = append(output, line.String())
+		output = append(output, dumpLine(node, level, values))
 		if inner := node.Nodes(); inner != nil {
 			output = dump(inner, level+1, values, output)
 		}
 	}
 	return output
+}
+
+// dumpLine gives the line of a node: where it is and what it is, and its value if asked.
+func dumpLine(node *Node, level int, values bool) string {
+	var line strings.Builder
+	line.WriteString(strings.Repeat(" ", level*2))
+	fmt.Fprintf(&line, "@%d %s", node.Offset(), node.Tag())
+	if node.IsConstructed() {
+		line.WriteString(" C ")
+	} else {
+		line.WriteString(" P ")
+	}
+	fmt.Fprintf(&line, "%d", node.Length())
+	if node.IndefiniteLength() {
+		line.WriteString(" indefinite")
+	}
+	fmt.Fprintf(&line, " %s/%s [%s]", plain(node.IdentifierOctets()), plain(node.LengthOctets()), node)
+	if values {
+		line.WriteString(value(node))
+		if !node.IsConstructed() && node.Length() > 0 {
+			if inner, ok := node.TryParseSubNodes(0); ok {
+				fmt.Fprintf(&line, " sub=%d", inner.Len())
+			}
+		}
+	}
+	return line.String()
 }
 
 func value(node *Node) string {
@@ -314,60 +319,73 @@ func hexBytes(tokens []string) ([]byte, error) {
 type quoted string
 
 func parseExpression(text string, pos *int) (any, error) {
-	for *pos < len(text) && text[*pos] == ' ' {
-		*pos++
-	}
+	skipSpaces(text, pos)
 	if *pos < len(text) && text[*pos] == '(' {
 		*pos++
-		list := []any{}
-		for {
-			for *pos < len(text) && text[*pos] == ' ' {
-				*pos++
-			}
-			if *pos >= len(text) {
-				return nil, errors.New("unfinished expression")
-			}
-			if text[*pos] == ')' {
-				*pos++
-				return list, nil
-			}
-			item, err := parseExpression(text, pos)
-			if err != nil {
-				return nil, err
-			}
-			list = append(list, item)
-		}
+		return parseList(text, pos)
 	}
 	if *pos < len(text) && text[*pos] == '"' {
 		*pos++
-		var units []uint16
-		for {
-			if *pos >= len(text) {
-				return nil, errors.New("unfinished text")
-			}
-			if text[*pos] == '"' {
-				break
-			}
-			if text[*pos] == '\\' {
-				unit, err := strconv.ParseUint(text[*pos+2:*pos+6], 16, 16)
-				if err != nil {
-					return nil, err
-				}
-				units = append(units, uint16(unit))
-				*pos += 6
-			} else {
-				units = append(units, uint16(text[*pos]))
-				*pos++
-			}
-		}
-		*pos++
-		return quoted(textOfUnits(units)), nil
+		return parseQuoted(text, pos)
 	}
 	start := *pos
 	for *pos < len(text) && text[*pos] != ' ' && text[*pos] != ')' {
 		*pos++
 	}
 	return text[start:*pos], nil
+}
+
+// skipSpaces moves the position past the spaces.
+func skipSpaces(text string, pos *int) {
+	for *pos < len(text) && text[*pos] == ' ' {
+		*pos++
+	}
+}
+
+// parseList reads the expressions of a list, after its opening parenthesis.
+func parseList(text string, pos *int) (any, error) {
+	list := []any{}
+	for {
+		skipSpaces(text, pos)
+		if *pos >= len(text) {
+			return nil, errors.New("unfinished expression")
+		}
+		if text[*pos] == ')' {
+			*pos++
+			return list, nil
+		}
+		item, err := parseExpression(text, pos)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, item)
+	}
+}
+
+// parseQuoted reads a text between quotes, after the opening one.
+func parseQuoted(text string, pos *int) (any, error) {
+	var units []uint16
+	for {
+		if *pos >= len(text) {
+			return nil, errors.New("unfinished text")
+		}
+		if text[*pos] == '"' {
+			break
+		}
+		if text[*pos] == '\\' {
+			unit, err := strconv.ParseUint(text[*pos+2:*pos+6], 16, 16)
+			if err != nil {
+				return nil, err
+			}
+			units = append(units, uint16(unit))
+			*pos += 6
+		} else {
+			units = append(units, uint16(text[*pos]))
+			*pos++
+		}
+	}
+	*pos++
+	return quoted(textOfUnits(units)), nil
 }
 
 // textOfUnits gives the text of UTF-16 code units. A surrogate without its pair, which a Go
@@ -445,44 +463,75 @@ func timeOf(item any) (time.Time, error) {
 	return timeOfTicks(ticks.Int64(), 0), nil
 }
 
+// operation is the list of an operation that builds a node: its name, and what it takes.
+type operation []any
+
+// arg gives the item of the index, or nil when the list ends before it.
+func (list operation) arg(index int) any {
+	if index < len(list) {
+		return list[index]
+	}
+	return nil
+}
+
+// word gives the item of the index when it is a word, or no text.
+func (list operation) word(index int) string {
+	text, _ := list.arg(index).(string)
+	return text
+}
+
+// rest builds the nodes of the items from the index on.
+func (list operation) rest(from int) ([]*Node, error) {
+	nodes := []*Node{}
+	for _, item := range list[min(from, len(list)):] {
+		node, err := build(item)
+		if err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, node)
+	}
+	return nodes, nil
+}
+
+// buildString builds the string of the type named by the first word.
+func buildString(list operation) (*Node, error) {
+	for universal := UniversalType(0); universal <= 36; universal++ {
+		if universal.String() == list.word(1) {
+			return NewString(universal, string(list.arg(2).(quoted))), nil
+		}
+	}
+	return nil, fmt.Errorf("not a type: %s", list.word(1))
+}
+
+// buildCollection builds the SEQUENCE, SET or SET OF of the nodes.
+func buildCollection(name string, nodes []*Node) *Node {
+	switch name {
+	case "seq":
+		return NewSequence(nodes...)
+	case "set":
+		return NewSet(nodes...)
+	}
+	return NewSetOf(nodes...)
+}
+
 func build(expression any) (*Node, error) {
-	list, ok := expression.([]any)
-	if !ok || len(list) == 0 {
+	items, ok := expression.([]any)
+	if !ok || len(items) == 0 {
 		return nil, fmt.Errorf("not an operation: %v", expression)
 	}
+	list := operation(items)
 	name, _ := list[0].(string)
-	arg := func(index int) any {
-		if index < len(list) {
-			return list[index]
-		}
-		return nil
-	}
-	word := func(index int) string {
-		text, _ := arg(index).(string)
-		return text
-	}
-	rest := func(from int) ([]*Node, error) {
-		nodes := []*Node{}
-		for _, item := range list[min(from, len(list)):] {
-			node, err := build(item)
-			if err != nil {
-				return nil, err
-			}
-			nodes = append(nodes, node)
-		}
-		return nodes, nil
-	}
 	switch name {
 	case "bool":
-		return NewBoolean(word(1) == "true"), nil
+		return NewBoolean(list.word(1) == "true"), nil
 	case "int":
-		value, err := whole(arg(1))
+		value, err := whole(list.arg(1))
 		if err != nil {
 			return nil, err
 		}
 		return NewInteger(value), nil
 	case "enum":
-		value, err := small(arg(1))
+		value, err := small(list.arg(1))
 		if err != nil {
 			return nil, err
 		}
@@ -490,105 +539,94 @@ func build(expression any) (*Node, error) {
 	case "null":
 		return NewNull(), nil
 	case "bits":
-		octets, err := octetsOf(arg(1))
+		octets, err := octetsOf(list.arg(1))
 		if err != nil {
 			return nil, err
 		}
-		unused, err := small(arg(2))
+		unused, err := small(list.arg(2))
 		if err != nil {
 			return nil, err
 		}
 		return NewBits(octets, unused), nil
 	case "octets":
-		octets, err := octetsOf(arg(1))
+		octets, err := octetsOf(list.arg(1))
 		if err != nil {
 			return nil, err
 		}
 		return NewOctetString(octets), nil
 	case "oid":
-		return NewObjectIdentifier(string(arg(1).(quoted))), nil
+		return NewObjectIdentifier(string(list.arg(1).(quoted))), nil
 	case "reloid":
-		return NewRelativeOID(string(arg(1).(quoted))), nil
+		return NewRelativeOID(string(list.arg(1).(quoted))), nil
 	case "str":
-		for universal := UniversalType(0); universal <= 36; universal++ {
-			if universal.String() == word(1) {
-				return NewString(universal, string(arg(2).(quoted))), nil
-			}
-		}
-		return nil, fmt.Errorf("not a type: %s", word(1))
+		return buildString(list)
 	case "utc":
-		value, err := timeOf(arg(1))
+		value, err := timeOf(list.arg(1))
 		if err != nil {
 			return nil, err
 		}
 		return NewUTCTime(value), nil
 	case "gentime":
-		value, err := timeOf(arg(1))
+		value, err := timeOf(list.arg(1))
 		if err != nil {
 			return nil, err
 		}
 		return NewGeneralizedTime(value), nil
 	case "real":
-		bits, err := strconv.ParseUint(word(1), 16, 64)
+		bits, err := strconv.ParseUint(list.word(1), 16, 64)
 		if err != nil {
 			return nil, err
 		}
 		return NewReal(math.Float64frombits(bits)), nil
 	case "prim":
-		octets, err := octetsOf(arg(2))
+		octets, err := octetsOf(list.arg(2))
 		if err != nil {
 			return nil, err
 		}
-		return NewNode(tagOf(word(1)), octets), nil
+		return NewNode(tagOf(list.word(1)), octets), nil
 	case "cons":
-		nodes, err := rest(2)
+		nodes, err := list.rest(2)
 		if err != nil {
 			return nil, err
 		}
-		return NewConstructed(tagOf(word(1)), nodes...), nil
+		return NewConstructed(tagOf(list.word(1)), nodes...), nil
 	case "seq", "set", "setof":
-		nodes, err := rest(1)
+		nodes, err := list.rest(1)
 		if err != nil {
 			return nil, err
 		}
-		switch name {
-		case "seq":
-			return NewSequence(nodes...), nil
-		case "set":
-			return NewSet(nodes...), nil
-		}
-		return NewSetOf(nodes...), nil
+		return buildCollection(name, nodes), nil
 	case "implicit", "explicit":
-		node, err := build(arg(2))
+		node, err := build(list.arg(2))
 		if err != nil {
 			return nil, err
 		}
 		if name == "implicit" {
-			return node.Implicit(tagOf(word(1))), nil
+			return node.Implicit(tagOf(list.word(1))), nil
 		}
-		return node.Explicit(tagOf(word(1))), nil
+		return node.Explicit(tagOf(list.word(1))), nil
 	case "withcontents":
-		node, err := build(arg(1))
+		node, err := build(list.arg(1))
 		if err != nil {
 			return nil, err
 		}
-		octets, err := octetsOf(arg(2))
+		octets, err := octetsOf(list.arg(2))
 		if err != nil {
 			return nil, err
 		}
 		return node.WithContents(octets), nil
 	case "withnodes":
-		node, err := build(arg(1))
+		node, err := build(list.arg(1))
 		if err != nil {
 			return nil, err
 		}
-		nodes, err := rest(2)
+		nodes, err := list.rest(2)
 		if err != nil {
 			return nil, err
 		}
 		return node.WithNodes(nodes...), nil
 	case "decode":
-		octets, err := octetsOf(arg(1))
+		octets, err := octetsOf(list.arg(1))
 		if err != nil {
 			return nil, err
 		}
@@ -650,25 +688,31 @@ func runVectorsOf(t *testing.T, prefix string, atLeast int, action func(text str
 		}
 		count++
 		actual := action(item.text[len(prefix):])
-		for i := 0; i < max(len(actual), len(item.expected)); i++ {
-			var got, want string
-			if i < len(actual) {
-				got = actual[i]
-			}
-			if i < len(item.expected) {
-				want = item.expected[i]
-			}
-			if got != want {
-				t.Errorf("line %d: %.200s\n result %d\n  got:  %s\n  want: %s", item.line, item.text, i+1, got, want)
-				break
-			}
-		}
+		compareWithExpected(t, item, actual)
 		if t.Failed() && count > 2000 {
 			return
 		}
 	}
 	if count <= atLeast {
 		t.Errorf("only %d cases found", count)
+	}
+}
+
+// compareWithExpected reports the first result of a case that is not the one the file expects.
+func compareWithExpected(t *testing.T, item vectorCase, actual []string) {
+	t.Helper()
+	for i := 0; i < max(len(actual), len(item.expected)); i++ {
+		var got, want string
+		if i < len(actual) {
+			got = actual[i]
+		}
+		if i < len(item.expected) {
+			want = item.expected[i]
+		}
+		if got != want {
+			t.Errorf("line %d: %.200s\n result %d\n  got:  %s\n  want: %s", item.line, item.text, i+1, got, want)
+			break
+		}
 	}
 }
 
@@ -736,23 +780,8 @@ func TestLazyVectors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		whole := decodeCase(data, 0)
-		lazy := decodeCase(data, Lazy)
-		if strings.Join(whole, "\n") == strings.Join(lazy, "\n") {
-			continue
-		}
-		// Data with more than one thing wrong: which one is found first depends on the order the
-		// nodes are read in, and reading lazily reads a level before the levels inside it.
-		otherError++
-		if len(whole) != len(lazy) {
-			t.Errorf("line %d: %d results, %d lazily", item.line, len(whole), len(lazy))
-			continue
-		}
-		for i := range whole {
-			if whole[i] != lazy[i] && !(strings.Contains(whole[i], ": error") && strings.Contains(lazy[i], ": error")) {
-				t.Errorf("line %d: %.200s\n  whole:  %s\n  lazily: %s", item.line, item.text, whole[i], lazy[i])
-				break
-			}
+		if !sameWhenLazy(t, item, data) {
+			otherError++
 		}
 	}
 	if count <= 500 {
@@ -761,6 +790,30 @@ func TestLazyVectors(t *testing.T) {
 	if otherError != 10 {
 		t.Errorf("%d cases with another error, the other libraries have 10", otherError)
 	}
+}
+
+// sameWhenLazy reports whether the data gives the same results decoded with Lazy; when it does
+// not, the results that differ must both be errors.
+func sameWhenLazy(t *testing.T, item vectorCase, data []byte) bool {
+	t.Helper()
+	whole := decodeCase(data, 0)
+	lazy := decodeCase(data, Lazy)
+	if strings.Join(whole, "\n") == strings.Join(lazy, "\n") {
+		return true
+	}
+	// Data with more than one thing wrong: which one is found first depends on the order the
+	// nodes are read in, and reading lazily reads a level before the levels inside it.
+	if len(whole) != len(lazy) {
+		t.Errorf("line %d: %d results, %d lazily", item.line, len(whole), len(lazy))
+		return false
+	}
+	for i := range whole {
+		if whole[i] != lazy[i] && !(strings.Contains(whole[i], ": error") && strings.Contains(lazy[i], ": error")) {
+			t.Errorf("line %d: %.200s\n  whole:  %s\n  lazily: %s", item.line, item.text, whole[i], lazy[i])
+			break
+		}
+	}
+	return false
 }
 
 // The cases are a copy of those of the MiniBer repository: with the two repositories one beside

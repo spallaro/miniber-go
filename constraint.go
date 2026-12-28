@@ -203,22 +203,9 @@ func (c valueRange) test(value any, alphabet bool, _ *constraintContext) answer 
 	// Numbers are compared with numbers, characters with characters.
 	_, lowText := c.minimum.(string)
 	_, highText := c.maximum.(string)
-	characters := lowText || highText
-	var point *big.Int
-	switch given := value.(type) {
-	case *big.Int:
-		if characters {
-			return answerUnknown
-		}
-		point = given
-	case string:
-		if !characters {
-			return answerUnknown
-		}
-		if given != "" && (alphabet || isOneCharacter(given)) {
-			first, _ := utf8.DecodeRuneInString(given)
-			point = big.NewInt(int64(first))
-		}
+	point, sameKind := rangePoint(value, lowText || highText, alphabet)
+	if !sameKind {
+		return answerUnknown
 	}
 	low, lowKnown := rangeBound(c.minimum)
 	high, highKnown := rangeBound(c.maximum)
@@ -228,6 +215,24 @@ func (c valueRange) test(value any, alphabet bool, _ *constraintContext) answer 
 	above := low == nil || point.Cmp(low) > 0 || !c.minimumOpen && point.Cmp(low) == 0
 	below := high == nil || point.Cmp(high) < 0 || !c.maximumOpen && point.Cmp(high) == 0
 	return yesOrNo(above && below)
+}
+
+// rangePoint gives the value as a number to compare with the bounds of a range, nil if it is not
+// one; sameKind is false for a number in a range of characters, or a text in a range of numbers.
+func rangePoint(value any, characters, alphabet bool) (point *big.Int, sameKind bool) {
+	switch given := value.(type) {
+	case *big.Int:
+		return given, !characters
+	case string:
+		if !characters {
+			return nil, false
+		}
+		if given != "" && (alphabet || isOneCharacter(given)) {
+			first, _ := utf8.DecodeRuneInString(given)
+			return big.NewInt(int64(first)), true
+		}
+	}
+	return nil, true
 }
 
 // rangeBound gives the bound as a number; nil for MIN and MAX; not known for what is not a bound.
@@ -341,72 +346,89 @@ func (c withComponents) test(value any, _ bool, context *constraintContext) answ
 	if !ok || element == nil || element.Kind() != KindSequence && element.Kind() != KindSet && element.Kind() != KindChoice {
 		return answerUnknown
 	}
-	isChoice := element.Kind() == KindChoice
-	find := func(name string) *Element {
-		if isChoice {
-			if element.hasChoice && element.choice == name {
-				return element.chosen
-			}
-			return nil
-		}
-		for _, f := range element.fields {
-			if f.name == name && !f.isDefault {
-				return f
-			}
-		}
-		return nil
-	}
 	result := answerYes
 	listed := map[string]bool{}
 	for _, component := range c.components {
 		listed[component.name] = true
-		field := find(component.name)
-		// 51.8.9: in a full specification, a component without PRESENT or ABSENT is PRESENT.
-		expected := component.presence
-		if expected == presenceAny && !c.partial && component.value == nil {
-			expected = presencePresent
-		}
-		if expected == presencePresent && field == nil {
-			context.reason = "the absence of " + component.name
+		switch c.testComponent(component, element, context) {
+		case answerNo:
 			return answerNo
-		}
-		if expected == presenceAbsent && field != nil {
-			context.reason = presenceOf + component.name
-			return answerNo
-		}
-		if field != nil && component.value != nil {
-			switch component.value.test(constraintValueOf(field), false, context) {
-			case answerNo:
-				reason := context.reason
-				if reason == "" {
-					reason = "the value"
-				}
-				context.reason = reason + " of " + component.name
-				return answerNo
-			case answerUnknown:
-				result = answerUnknown
-			}
+		case answerUnknown:
+			result = answerUnknown
 		}
 	}
 	if !c.partial {
 		// 51.8.9: components that are not listed must be absent.
-		extra := ""
-		if isChoice {
-			if element.hasChoice && !listed[element.choice] {
-				context.reason = presenceOf + element.choice
-				return answerNo
-			}
-		} else {
-			for _, f := range element.fields {
-				if !f.isDefault && !listed[f.name] {
-					extra = f.name
-					context.reason = presenceOf + extra
-					return answerNo
-				}
-			}
+		if extra, found := unlistedComponent(element, listed); found {
+			context.reason = presenceOf + extra
+			return answerNo
 		}
 	}
 	return result
+}
+
+// componentOf gives the component of a SEQUENCE or SET that is there, or the alternative of a
+// CHOICE that is chosen, by name; nil if it is absent.
+func componentOf(element *Element, name string) *Element {
+	if element.Kind() == KindChoice {
+		if element.hasChoice && element.choice == name {
+			return element.chosen
+		}
+		return nil
+	}
+	for _, f := range element.fields {
+		if f.name == name && !f.isDefault {
+			return f
+		}
+	}
+	return nil
+}
+
+// testComponent tests what WITH COMPONENTS says of one component: its presence and its value.
+func (c withComponents) testComponent(component componentConstraint, element *Element, context *constraintContext) answer {
+	field := componentOf(element, component.name)
+	// 51.8.9: in a full specification, a component without PRESENT or ABSENT is PRESENT.
+	expected := component.presence
+	if expected == presenceAny && !c.partial && component.value == nil {
+		expected = presencePresent
+	}
+	if expected == presencePresent && field == nil {
+		context.reason = "the absence of " + component.name
+		return answerNo
+	}
+	if expected == presenceAbsent && field != nil {
+		context.reason = presenceOf + component.name
+		return answerNo
+	}
+	if field == nil || component.value == nil {
+		return answerYes
+	}
+	tested := component.value.test(constraintValueOf(field), false, context)
+	if tested == answerNo {
+		reason := context.reason
+		if reason == "" {
+			reason = "the value"
+		}
+		context.reason = reason + " of " + component.name
+	}
+	return tested
+}
+
+// unlistedComponent gives the name of a component that is there and is not among the listed
+// ones, if there is one.
+func unlistedComponent(element *Element, listed map[string]bool) (name string, found bool) {
+	if element.Kind() == KindChoice {
+		if element.hasChoice && !listed[element.choice] {
+			return element.choice, true
+		}
+		return "", false
+	}
+	for _, f := range element.fields {
+		if !f.isDefault && !listed[f.name] {
+			return f.name, true
+		}
+	}
+	return "", false
 }
 
 // containedSubtype holds the values of another type.
@@ -684,15 +706,7 @@ func (p *constraintParser) intersectionElements() constraint {
 func (p *constraintParser) elements() constraint {
 	t := p.peek()
 	if t.is("(") {
-		p.nesting++
-		if p.nesting > maxConstraintNesting {
-			panic(notUnderstood{})
-		}
-		p.pos++
-		inner := p.elementSet()
-		p.expect(")")
-		p.nesting--
-		return inner
+		return p.nested()
 	}
 	if p.accept("SIZE") {
 		return sizeConstraint{p.parenthesized()}
@@ -705,11 +719,7 @@ func (p *constraintParser) elements() constraint {
 		return notInterpreted{}
 	}
 	if p.accept("WITH") {
-		if p.accept("COMPONENT") {
-			return withComponent{p.parenthesized()}
-		}
-		p.expect("COMPONENTS")
-		return p.components()
+		return p.innerType()
 	}
 	if p.accept("INCLUDES") {
 		return p.containedType()
@@ -717,6 +727,33 @@ func (p *constraintParser) elements() constraint {
 	if t.isTypeReference() && !t.is("MIN") && !t.is("MAX") && !t.is("TRUE") && !t.is("FALSE") {
 		return p.containedType()
 	}
+	return p.valueOrRange()
+}
+
+// nested reads the elements written in parentheses.
+func (p *constraintParser) nested() constraint {
+	p.nesting++
+	if p.nesting > maxConstraintNesting {
+		panic(notUnderstood{})
+	}
+	p.pos++
+	inner := p.elementSet()
+	p.expect(")")
+	p.nesting--
+	return inner
+}
+
+// innerType reads what follows WITH: COMPONENT or COMPONENTS.
+func (p *constraintParser) innerType() constraint {
+	if p.accept("COMPONENT") {
+		return withComponent{p.parenthesized()}
+	}
+	p.expect("COMPONENTS")
+	return p.components()
+}
+
+// valueOrRange reads a single value, or a range of values.
+func (p *constraintParser) valueOrRange() constraint {
 	low, lowUnbounded := p.bound()
 	lowOpen := p.accept("<")
 	if !p.accept("..") {

@@ -196,6 +196,43 @@ func checkWithoutContents(node *Node, rules EncodingRules, open *int) error {
 	}
 	universal := UniversalType(node.tagNumber)
 	switch universal {
+	case TypeBoolean, TypeInteger, TypeEnumerated, TypeNull, TypeTime, TypeDate, TypeTimeOfDay,
+		TypeDateTime, TypeDuration:
+		return checkLengthAlone(node, rules, universal)
+	case TypeObjectIdentifier, TypeRelativeOID:
+		return checkOIDLength(node, rules, universal)
+	case TypeReal:
+		return mustBePrimitive(node, rules, "8.5.1")
+	case TypeEndOfContents:
+		// The two octets 00 00 that end an indefinite length; anything else is out of place.
+		if node.constructed || node.indefinite || node.length != 0 || len(node.header) != 2 || *open == 0 {
+			return fail(node, rules, "end-of-contents octets out of an indefinite-length encoding (8.1.5)")
+		}
+		*open--
+	case TypeSequence:
+		return mustBeConstructed(node, rules, "8.9.1")
+	case TypeSet:
+		return mustBeConstructed(node, rules, "8.11.1")
+	case TypeExternal:
+		return mustBeConstructed(node, rules, "8.18.1")
+	case TypeEmbeddedPDV:
+		return mustBeConstructed(node, rules, "8.17.1")
+	case TypeCharacterString:
+		return mustBeConstructed(node, rules, "8.24.1")
+	case TypeOIDIRI:
+		return mustBePrimitive(node, rules, "8.21.1")
+	case TypeRelativeOIDIRI:
+		return mustBePrimitive(node, rules, "8.22.1")
+	default:
+		return checkStringWithoutContents(node, rules, universal)
+	}
+	return nil
+}
+
+// checkLengthAlone checks, with NoData, the form and the length of the primitive types whose
+// length is fixed or can't be zero.
+func checkLengthAlone(node *Node, rules EncodingRules, universal UniversalType) error {
+	switch universal {
 	case TypeBoolean:
 		if err := mustBePrimitive(node, rules, "8.2.1"); err != nil {
 			return err
@@ -217,63 +254,52 @@ func checkWithoutContents(node *Node, rules EncodingRules, open *int) error {
 		if node.length != 0 {
 			return fail(node, rules, "NULL must have no contents (8.8.2)")
 		}
-	case TypeObjectIdentifier, TypeRelativeOID:
-		clause, name := "8.19.1", "OBJECT IDENTIFIER"
-		if universal == TypeRelativeOID {
-			clause, name = "8.20.1", "RELATIVE-OID"
-		}
-		if err := mustBePrimitive(node, rules, clause); err != nil {
-			return err
-		}
-		if node.length == 0 {
-			// The error of a value without contents.
-			return node.errorf("%s must have at least 1 content octet", name)
-		}
-	case TypeReal:
-		return mustBePrimitive(node, rules, "8.5.1")
-	case TypeEndOfContents:
-		// The two octets 00 00 that end an indefinite length; anything else is out of place.
-		if node.constructed || node.indefinite || node.length != 0 || len(node.header) != 2 || *open == 0 {
-			return fail(node, rules, "end-of-contents octets out of an indefinite-length encoding (8.1.5)")
-		}
-		*open--
-	case TypeSequence:
-		return mustBeConstructed(node, rules, "8.9.1")
-	case TypeSet:
-		return mustBeConstructed(node, rules, "8.11.1")
-	case TypeExternal:
-		return mustBeConstructed(node, rules, "8.18.1")
-	case TypeEmbeddedPDV:
-		return mustBeConstructed(node, rules, "8.17.1")
-	case TypeCharacterString:
-		return mustBeConstructed(node, rules, "8.24.1")
-	case TypeTime, TypeDate, TypeTimeOfDay, TypeDateTime, TypeDuration:
+	default:
+		// The time types.
 		if err := mustBePrimitive(node, rules, "8.26"); err != nil {
 			return err
 		}
 		if node.length == 0 {
 			return checkTimeText(node, rules, universal, nil)
 		}
-	case TypeOIDIRI:
-		return mustBePrimitive(node, rules, "8.21.1")
-	case TypeRelativeOIDIRI:
-		return mustBePrimitive(node, rules, "8.22.1")
-	default:
-		if !universal.IsString() {
-			return notAssigned(node, rules)
+	}
+	return nil
+}
+
+// checkOIDLength checks, with NoData, the form and the length of an OBJECT IDENTIFIER or a
+// RELATIVE-OID.
+func checkOIDLength(node *Node, rules EncodingRules, universal UniversalType) error {
+	clause, name := "8.19.1", "OBJECT IDENTIFIER"
+	if universal == TypeRelativeOID {
+		clause, name = "8.20.1", "RELATIVE-OID"
+	}
+	if err := mustBePrimitive(node, rules, clause); err != nil {
+		return err
+	}
+	if node.length == 0 {
+		// The error of a value without contents.
+		return node.errorf("%s must have at least 1 content octet", name)
+	}
+	return nil
+}
+
+// checkStringWithoutContents checks, with NoData, the form and the length of a string; a
+// universal type that is not one is not assigned.
+func checkStringWithoutContents(node *Node, rules EncodingRules, universal UniversalType) error {
+	if !universal.IsString() {
+		return notAssigned(node, rules)
+	}
+	if node.constructed {
+		if rules == DER {
+			return fail(node, rules, "strings must use the primitive form (10.2)")
 		}
-		if node.constructed {
-			if rules == DER {
-				return fail(node, rules, "strings must use the primitive form (10.2)")
-			}
-			return nil // CER: the segments are not there to be counted
-		}
-		if rules == CER && node.length > cerSegmentSize {
-			return fail(node, rules, "strings longer than 1000 octets must be constructed (9.2)")
-		}
-		if universal == TypeBitString && node.length == 0 {
-			return fail(node, rules, "BIT STRING must have the unused bits octet (8.6.2)")
-		}
+		return nil // CER: the segments are not there to be counted
+	}
+	if rules == CER && node.length > cerSegmentSize {
+		return fail(node, rules, "strings longer than 1000 octets must be constructed (9.2)")
+	}
+	if universal == TypeBitString && node.length == 0 {
+		return fail(node, rules, "BIT STRING must have the unused bits octet (8.6.2)")
 	}
 	return nil
 }
@@ -287,15 +313,7 @@ func checkReal(node *Node, rules EncodingRules) error {
 	}
 	first := c[0]
 	if first&0x80 == 0 {
-		if first&0x40 == 0 && first != 0x03 {
-			return fail(node, rules, "a decimal REAL must use the NR3 form (11.3.2)")
-		}
-		if first&0x40 == 0 && !isCanonicalDecimal(c) {
-			return fail(node, rules, `a decimal REAL must be written as mantissa, ".E" and exponent, with no digit, sign or space that can be left out (11.3.2)`)
-		}
-		// Special values are one octet, checked when the value is read.
-		_, err := node.ReadReal()
-		return err
+		return checkDecimalOrSpecialReal(node, rules)
 	}
 	if first&0x30 != 0 {
 		return fail(node, rules, "a binary REAL must use base 2 (11.3.1)")
@@ -324,6 +342,21 @@ func checkReal(node *Node, rules EncodingRules) error {
 		return fail(node, rules, "the mantissa of a REAL must be odd, without leading zero octets (11.3.1)")
 	}
 	return nil
+}
+
+// checkDecimalOrSpecialReal checks a REAL that is not binary: a decimal one (11.3.2) or a special value.
+func checkDecimalOrSpecialReal(node *Node, rules EncodingRules) error {
+	c := node.contents
+	first := c[0]
+	if first&0x40 == 0 && first != 0x03 {
+		return fail(node, rules, "a decimal REAL must use the NR3 form (11.3.2)")
+	}
+	if first&0x40 == 0 && !isCanonicalDecimal(c) {
+		return fail(node, rules, `a decimal REAL must be written as mantissa, ".E" and exponent, with no digit, sign or space that can be left out (11.3.2)`)
+	}
+	// Special values are one octet, checked when the value is read.
+	_, err := node.ReadReal()
+	return err
 }
 
 // isCanonicalDecimal reports X.690 11.3.2: after the first octet, [-] digits ".E" exponent. The
@@ -386,41 +419,14 @@ func checkString(node *Node, rules EncodingRules, universal UniversalType) error
 	if rules == DER {
 		return fail(node, rules, "strings must use the primitive form (10.2)")
 	}
-	// CER 9.2: primitive segments, 1000 octets each but the last. They are BIT STRINGs for a
-	// BIT STRING and OCTET STRINGs for the other types (8.6.4, 8.7.3, 8.23.6).
-	segmentType := TypeOctetString
-	total := 0
-	if bitString {
-		segmentType = TypeBitString
-		total = 1
-	}
 	inner, err := node.readLazy()
 	if err != nil {
 		return err
 	}
 	count := inner.Len()
-	for i := 0; i < count; i++ {
-		segment := inner.items[i]
-		if segment.constructed || segment.class != ClassUniversal || UniversalType(segment.tagNumber) != segmentType {
-			return fail(segment, rules, "segments of a constructed %s must be primitive %s (9.2)", universal, segmentType)
-		}
-		if i < count-1 && segment.length != cerSegmentSize {
-			return fail(segment, rules, "every segment but the last must have 1000 contents octets, found %d (9.2)", segment.length)
-		}
-		if bitString {
-			c := segment.contents
-			if len(c) == 0 || (i < count-1 && c[0] != 0) {
-				return fail(segment, rules, "only the last BIT STRING segment can have unused bits (8.6.4)")
-			}
-			if i == count-1 {
-				if err := checkUnusedBits(segment, rules, c); err != nil {
-					return err
-				}
-			}
-			total += len(c) - 1
-		} else {
-			total += segment.length
-		}
+	total, err := checkSegments(inner, rules, universal)
+	if err != nil {
+		return err
 	}
 	if total <= cerSegmentSize {
 		return fail(node, rules, "strings of up to 1000 octets must be primitive (9.2)")
@@ -432,6 +438,52 @@ func checkString(node *Node, rules EncodingRules, universal UniversalType) error
 	if last := inner.items[count-1]; last.length == emptyLength {
 		// The same value without this segment is the one way to write it.
 		return fail(last, rules, "the last segment must not be empty (9.2)")
+	}
+	return nil
+}
+
+// checkSegments checks the segments of a constructed string in CER, and gives the octets of the
+// string they make (with the unused bits octet, for a BIT STRING).
+func checkSegments(inner *Nodes, rules EncodingRules, universal UniversalType) (int, error) {
+	// CER 9.2: primitive segments, 1000 octets each but the last. They are BIT STRINGs for a
+	// BIT STRING and OCTET STRINGs for the other types (8.6.4, 8.7.3, 8.23.6).
+	bitString := universal == TypeBitString
+	segmentType := TypeOctetString
+	total := 0
+	if bitString {
+		segmentType = TypeBitString
+		total = 1
+	}
+	count := inner.Len()
+	for i := 0; i < count; i++ {
+		segment := inner.items[i]
+		last := i == count-1
+		if segment.constructed || segment.class != ClassUniversal || UniversalType(segment.tagNumber) != segmentType {
+			return 0, fail(segment, rules, "segments of a constructed %s must be primitive %s (9.2)", universal, segmentType)
+		}
+		if !last && segment.length != cerSegmentSize {
+			return 0, fail(segment, rules, "every segment but the last must have 1000 contents octets, found %d (9.2)", segment.length)
+		}
+		if !bitString {
+			total += segment.length
+			continue
+		}
+		if err := checkBitSegment(segment, rules, last); err != nil {
+			return 0, err
+		}
+		total += len(segment.contents) - 1
+	}
+	return total, nil
+}
+
+// checkBitSegment checks the unused bits of a segment of a constructed BIT STRING in CER.
+func checkBitSegment(segment *Node, rules EncodingRules, last bool) error {
+	c := segment.contents
+	if len(c) == 0 || (!last && c[0] != 0) {
+		return fail(segment, rules, "only the last BIT STRING segment can have unused bits (8.6.4)")
+	}
+	if last {
+		return checkUnusedBits(segment, rules, c)
 	}
 	return nil
 }

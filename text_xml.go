@@ -85,6 +85,19 @@ type xmlReader struct {
 	xml        []uint16
 	pos        int
 	lineStarts []int
+	// The first element, and the elements not closed yet, the innermost last.
+	root *xmlElement
+	open []xmlOpened
+	// The elements read so far.
+	elements int
+	// The text read and not yet given to the innermost element.
+	text []uint16
+}
+
+// xmlOpened is an element whose end tag was not read yet, with its name as written.
+type xmlOpened struct {
+	element   *xmlElement
+	qualified string
 }
 
 func parseXML(text string) *xmlElement {
@@ -188,18 +201,21 @@ func (r *xmlReader) instruction() {
 	r.skipTo("?>", "processing instruction")
 }
 
+// The parts of an XML declaration, in the order they are written in.
+const xmlVersion, xmlStandalone = 0, 2
+
+var xmlDeclarationNames = [...]string{"version", "encoding", "standalone"}
+
 // declaration reads the XML declaration, after its name (XML 2.8): the version, which is 1.0;
 // then the encoding, whatever it is, as the text is characters already; then standalone, yes or
 // no. Each is written once, in this order, with white space before it.
 func (r *xmlReader) declaration() {
-	const version, encoding, standalone = 0, 1, 2
-	names := []string{"version", "encoding", "standalone"}
-	next := version
+	next := xmlVersion
 	for {
 		spaceAt := r.pos
 		r.skipSpace()
 		if r.startsWith("?>") {
-			if next == version {
+			if next == xmlVersion {
 				panic(r.error("the XML declaration has no version", r.pos))
 			}
 			r.pos += 2
@@ -211,54 +227,70 @@ func (r *xmlReader) declaration() {
 		if r.pos == spaceAt {
 			panic(r.error("white space expected in the XML declaration", r.pos))
 		}
-		found := -1
-		for i := next; i < len(names); i++ {
-			if r.startsWith(names[i]) && !isNameChar(r.unit(r.pos+len(names[i]))) {
-				found = i
-				break
-			}
-		}
-		if found < 0 || next == version && found != version {
-			expected := "version"
-			if next != version {
-				expected = `encoding, standalone or "?>"`
-				if next == standalone {
-					expected = `standalone or "?>"`
-				} else if next > standalone {
-					expected = `"?>"`
-				}
-			}
-			panic(r.error(expected+" expected in the XML declaration", r.pos))
-		}
-		r.pos += len(names[found])
-		r.skipSpace()
-		if r.unit(r.pos) != '=' {
-			panic(r.error(`"=" expected in the XML declaration`, r.pos))
-		}
-		r.pos++
-		r.skipSpace()
-		quote := r.unit(r.pos)
-		if r.pos >= len(r.xml) || quote != '"' && quote != '\'' {
-			panic(r.error("a value in quotes expected in the XML declaration", r.pos))
-		}
-		start := r.pos + 1
-		closing := start
-		for closing < len(r.xml) && r.xml[closing] != quote {
-			closing++
-		}
-		if closing >= len(r.xml) {
-			panic(r.error("a value of the XML declaration is not closed", r.pos))
-		}
-		value := stringOfUnits(r.xml[start:closing])
-		switch {
-		case found == version && value != "1.0":
-			panic(r.error("the version of XML must be 1.0", start))
-		case found == standalone && value != "yes" && value != "no":
-			panic(r.error("standalone must be yes or no", start))
-		}
-		r.pos = closing + 1
+		found := r.declarationName(next)
+		r.declarationValue(found)
 		next = found + 1
 	}
+}
+
+// declarationName reads the name of a part of the XML declaration, one of those from next on, and
+// gives which it is.
+func (r *xmlReader) declarationName(next int) int {
+	found := -1
+	for i := next; i < len(xmlDeclarationNames); i++ {
+		if r.startsWith(xmlDeclarationNames[i]) && !isNameChar(r.unit(r.pos+len(xmlDeclarationNames[i]))) {
+			found = i
+			break
+		}
+	}
+	if found < 0 || next == xmlVersion && found != xmlVersion {
+		panic(r.error(expectedInDeclaration(next)+" expected in the XML declaration", r.pos))
+	}
+	r.pos += len(xmlDeclarationNames[found])
+	return found
+}
+
+// expectedInDeclaration says what can be written in the XML declaration from a part on.
+func expectedInDeclaration(next int) string {
+	switch {
+	case next == xmlVersion:
+		return xmlDeclarationNames[xmlVersion]
+	case next == xmlStandalone:
+		return `standalone or "?>"`
+	case next > xmlStandalone:
+		return `"?>"`
+	}
+	return `encoding, standalone or "?>"`
+}
+
+// declarationValue reads "=" and the value in quotes of a part of the XML declaration.
+func (r *xmlReader) declarationValue(found int) {
+	r.skipSpace()
+	if r.unit(r.pos) != '=' {
+		panic(r.error(`"=" expected in the XML declaration`, r.pos))
+	}
+	r.pos++
+	r.skipSpace()
+	quote := r.unit(r.pos)
+	if r.pos >= len(r.xml) || quote != '"' && quote != '\'' {
+		panic(r.error("a value in quotes expected in the XML declaration", r.pos))
+	}
+	start := r.pos + 1
+	closing := start
+	for closing < len(r.xml) && r.xml[closing] != quote {
+		closing++
+	}
+	if closing >= len(r.xml) {
+		panic(r.error("a value of the XML declaration is not closed", r.pos))
+	}
+	value := stringOfUnits(r.xml[start:closing])
+	switch {
+	case found == xmlVersion && value != "1.0":
+		panic(r.error("the version of XML must be 1.0", start))
+	case found == xmlStandalone && value != "yes" && value != "no":
+		panic(r.error("standalone must be yes or no", start))
+	}
+	r.pos = closing + 1
 }
 
 func (r *xmlReader) name() string {
@@ -281,108 +313,26 @@ func (r *xmlReader) parse() *xmlElement {
 	if r.pos+1 >= len(xml) || xml[r.pos] != '<' || !isNameStart(xml[r.pos+1]) {
 		panic(r.error("an element expected", r.pos))
 	}
-	type opened struct {
-		element   *xmlElement
-		qualified string
-	}
-	var root *xmlElement
-	var open []opened
-	elements := 0
-	var text []uint16
-	flush := func() {
-		if len(text) > 0 {
-			top := open[len(open)-1].element
-			top.children = append(top.children, xmlChild{text: stringOfUnits(text)})
-			text = text[:0]
-		}
-	}
 	for {
 		if r.pos >= len(xml) {
-			panic(r.error(fmt.Sprintf("element <%s> not closed", unquoted(open[len(open)-1].qualified)), r.pos))
+			panic(r.error(fmt.Sprintf("element <%s> not closed", unquoted(r.open[len(r.open)-1].qualified)), r.pos))
 		}
-		c := xml[r.pos]
 		switch {
-		case c != '<':
-			switch {
-			case c == '&':
-				text = append(text, r.reference()...)
-			case c == 0x0d:
-				// XML 2.11: a line break is one line feed.
-				text = append(text, '\n')
-				if r.unit(r.pos+1) == 0x0a {
-					r.pos += 2
-				} else {
-					r.pos++
-				}
-			case c < 0x20 && c != 0x09 && c != 0x0a || c == 0xfffe || c == 0xffff:
-				panic(r.error("character not allowed", r.pos))
-			case c == ']' && r.startsWith("]]>"):
-				// XML 2.4: the end of a CDATA section is not text.
-				panic(r.error(`"]]>" is not allowed in text`, r.pos))
-			default:
-				text = append(text, c)
-				r.pos++
-			}
+		case xml[r.pos] != '<':
+			r.charData()
 		case r.startsWith("<!--"):
 			r.pos += 4
 			r.skipTo("-->", "comment")
 		case r.startsWith("<![CDATA["):
-			r.pos += 9
-			section := r.skipTo("]]>", "CDATA section")
-			for i := 0; i < len(section); i++ {
-				if section[i] != 0x0d {
-					text = append(text, section[i])
-					continue
-				}
-				text = append(text, '\n')
-				if i+1 < len(section) && section[i+1] == 0x0a {
-					i++
-				}
-			}
+			r.cdata()
 		case r.startsWith("<?"):
 			r.instruction()
 		case r.startsWith("</"):
-			at := r.pos
-			r.pos += 2
-			qualified := r.name()
-			r.skipSpace()
-			if r.unit(r.pos) != '>' {
-				panic(r.error(`">" expected`, r.pos))
-			}
-			r.pos++
-			top := open[len(open)-1]
-			if qualified != top.qualified {
-				panic(r.error(fmt.Sprintf("</%s> expected, found </%s>", unquoted(top.qualified), unquoted(qualified)), at))
-			}
-			flush()
-			open = open[:len(open)-1]
+			r.endTag()
 		default:
-			r.pos++
-			// The limits, as the text is read: an element takes many times the memory of its
-			// text. The values nest for 64 levels (the check is where they are read, and says
-			// where); the last can hold an empty element, as <true/>. Nothing is read beyond.
-			if len(open) > maxTextDepth {
-				panic(r.error(fmt.Sprintf("more than %d levels of nesting", maxTextDepth), r.pos))
-			}
-			if elements++; elements > maxTextValues {
-				panic(r.error(fmt.Sprintf("more than %d elements", maxTextValues), r.pos))
-			}
-			line, position := r.where(r.pos)
-			qualified := r.name()
-			element := &xmlElement{name: qualified[strings.LastIndexByte(qualified, ':')+1:], line: line, position: position}
-			empty := r.attributes()
-			if root == nil {
-				root = element
-			} else {
-				flush()
-				top := open[len(open)-1].element
-				top.children = append(top.children, xmlChild{element: element})
-			}
-			if !empty {
-				open = append(open, opened{element, qualified})
-			}
+			r.startTag()
 		}
-		if len(open) == 0 {
+		if len(r.open) == 0 {
 			break
 		}
 	}
@@ -390,7 +340,104 @@ func (r *xmlReader) parse() *xmlElement {
 	if r.pos < len(xml) {
 		panic(r.error("text after the element", r.pos))
 	}
-	return root
+	return r.root
+}
+
+// flushText gives the text read so far to the innermost element.
+func (r *xmlReader) flushText() {
+	if len(r.text) > 0 {
+		top := r.open[len(r.open)-1].element
+		top.children = append(top.children, xmlChild{text: stringOfUnits(r.text)})
+		r.text = r.text[:0]
+	}
+}
+
+// charData reads the text of an element, up to the next "<" or to the end.
+func (r *xmlReader) charData() {
+	for r.pos < len(r.xml) && r.xml[r.pos] != '<' {
+		c := r.xml[r.pos]
+		switch {
+		case c == '&':
+			r.text = append(r.text, r.reference()...)
+		case c == 0x0d:
+			// XML 2.11: a line break is one line feed.
+			r.text = append(r.text, '\n')
+			r.pos++
+			if r.unit(r.pos) == 0x0a {
+				r.pos++
+			}
+		case c < 0x20 && c != 0x09 && c != 0x0a || c == 0xfffe || c == 0xffff:
+			panic(r.error("character not allowed", r.pos))
+		case c == ']' && r.startsWith("]]>"):
+			// XML 2.4: the end of a CDATA section is not text.
+			panic(r.error(`"]]>" is not allowed in text`, r.pos))
+		default:
+			r.text = append(r.text, c)
+			r.pos++
+		}
+	}
+}
+
+// cdata reads a CDATA section: text as it is, but for its line breaks.
+func (r *xmlReader) cdata() {
+	r.pos += 9
+	section := r.skipTo("]]>", "CDATA section")
+	for i := 0; i < len(section); i++ {
+		if section[i] != 0x0d {
+			r.text = append(r.text, section[i])
+			continue
+		}
+		r.text = append(r.text, '\n')
+		if i+1 < len(section) && section[i+1] == 0x0a {
+			i++
+		}
+	}
+}
+
+// endTag reads an end tag, which closes the innermost element.
+func (r *xmlReader) endTag() {
+	at := r.pos
+	r.pos += 2
+	qualified := r.name()
+	r.skipSpace()
+	if r.unit(r.pos) != '>' {
+		panic(r.error(`">" expected`, r.pos))
+	}
+	r.pos++
+	top := r.open[len(r.open)-1]
+	if qualified != top.qualified {
+		panic(r.error(fmt.Sprintf("</%s> expected, found </%s>", unquoted(top.qualified), unquoted(qualified)), at))
+	}
+	r.flushText()
+	r.open = r.open[:len(r.open)-1]
+}
+
+// startTag reads a start tag or the tag of an empty element: a new element in the innermost one.
+func (r *xmlReader) startTag() {
+	r.pos++
+	// The limits, as the text is read: an element takes many times the memory of its
+	// text. The values nest for 64 levels (the check is where they are read, and says
+	// where); the last can hold an empty element, as <true/>. Nothing is read beyond.
+	if len(r.open) > maxTextDepth {
+		panic(r.error(fmt.Sprintf("more than %d levels of nesting", maxTextDepth), r.pos))
+	}
+	if r.elements++; r.elements > maxTextValues {
+		panic(r.error(fmt.Sprintf("more than %d elements", maxTextValues), r.pos))
+	}
+	line, position := r.where(r.pos)
+	qualified := r.name()
+	element := &xmlElement{name: qualified[strings.LastIndexByte(qualified, ':')+1:], line: line, position: position}
+	empty := r.attributes()
+	if r.root == nil {
+		r.root = element
+	} else {
+		r.flushText()
+		top := r.open[len(r.open)-1].element
+		top.children = append(top.children, xmlChild{element: element})
+	}
+	if !empty {
+		r.open = append(r.open, xmlOpened{element, qualified})
+	}
 }
 
 // attributes passes over the attributes of a start tag, up to its end. True if the tag is of an
@@ -417,27 +464,32 @@ func (r *xmlReader) attributes() bool {
 		}
 		r.pos++
 		r.skipSpace()
-		quote := r.unit(r.pos)
-		if quote != '"' && quote != '\'' {
-			panic(r.error("a quoted value expected", r.pos))
+		r.attributeValue()
+	}
+}
+
+// attributeValue passes over the value of an attribute, in its quotes.
+func (r *xmlReader) attributeValue() {
+	quote := r.unit(r.pos)
+	if quote != '"' && quote != '\'' {
+		panic(r.error("a quoted value expected", r.pos))
+	}
+	end := -1
+	for i := r.pos + 1; i < len(r.xml); i++ {
+		if r.xml[i] == quote {
+			end = i
+			break
 		}
-		end := -1
-		for i := r.pos + 1; i < len(r.xml); i++ {
-			if r.xml[i] == quote {
-				end = i
-				break
-			}
-		}
-		if end < 0 {
+	}
+	if end < 0 {
+		panic(r.error("attribute value not closed", r.pos))
+	}
+	for _, c := range r.xml[r.pos+1 : end] {
+		if c == '<' {
 			panic(r.error("attribute value not closed", r.pos))
 		}
-		for _, c := range r.xml[r.pos+1 : end] {
-			if c == '<' {
-				panic(r.error("attribute value not closed", r.pos))
-			}
-		}
-		r.pos = end + 1
 	}
+	r.pos = end + 1
 }
 
 // reference reads "&name;", "&#n;" or "&#xn;".
@@ -447,52 +499,64 @@ func (r *xmlReader) reference() []uint16 {
 	if end >= 0 && end-r.pos <= 12 {
 		name = stringOfUnits(r.xml[r.pos+1 : end])
 	}
-	code := -1
-	switch name {
-	case "amp":
-		code = '&'
-	case "lt":
-		code = '<'
-	case "gt":
-		code = '>'
-	case "quot":
-		code = '"'
-	case "apos":
-		code = '\''
-	default:
-		hex := strings.HasPrefix(name, "#x")
-		digits := ""
-		if hex {
-			digits = name[2:]
-		} else if strings.HasPrefix(name, "#") {
-			digits = name[1:]
-		}
-		numberBase := 10
-		if hex {
-			numberBase = 16
-		}
-		if len(digits) > 0 {
-			code = 0
-		}
-		for i := 0; i < len(digits) && code >= 0; i++ {
-			digit, ok := tryNumber(digits[i:i+1], numberBase)
-			if !ok {
-				code = -1
-			} else {
-				code = code*numberBase + digit
-			}
-		}
-		allowed := code == 0x09 || code == 0x0a || code == 0x0d || code >= 0x20 && code <= 0xd7ff ||
-			code >= 0xe000 && code <= 0xfffd || code >= 0x10000 && code <= 0x10ffff
-		if !allowed {
-			code = -1
-		}
-	}
+	code := referenceCode(name)
 	if code < 0 {
 		panic(r.error("reference not allowed", r.pos))
 	}
 	r.pos = end + 1
 	return utf16.Encode([]rune{rune(code)})
+}
+
+// referenceCode gives the character a reference with that name stands for; -1 if there is none.
+func referenceCode(name string) int {
+	switch name {
+	case "amp":
+		return '&'
+	case "lt":
+		return '<'
+	case "gt":
+		return '>'
+	case "quot":
+		return '"'
+	case "apos":
+		return '\''
+	}
+	return characterReferenceCode(name)
+}
+
+// characterReferenceCode gives the character of "#n" or "#xn"; -1 if it is not one XML allows.
+func characterReferenceCode(name string) int {
+	hex := strings.HasPrefix(name, "#x")
+	digits := ""
+	numberBase := 10
+	if hex {
+		digits = name[2:]
+		numberBase = 16
+	} else if strings.HasPrefix(name, "#") {
+		digits = name[1:]
+	}
+	if len(digits) == 0 {
+		return -1
+	}
+	code := 0
+	for i := 0; i < len(digits) && code >= 0; i++ {
+		digit, ok := tryNumber(digits[i:i+1], numberBase)
+		if !ok {
+			code = -1
+		} else {
+			code = code*numberBase + digit
+		}
+	}
+	if !isXMLCharacter(code) {
+		return -1
+	}
+	return code
+}
+
+// isXMLCharacter reports a code XML allows as a character (XML 2.2).
+func isXMLCharacter(code int) bool {
+	return code == 0x09 || code == 0x0a || code == 0x0d || code >= 0x20 && code <= 0xd7ff ||
+		code >= 0xe000 && code <= 0xfffd || code >= 0x10000 && code <= 0x10ffff
 }
 
 // ---------------------------------------------------------------
@@ -656,42 +720,9 @@ func writeXMLValue(e *Element, indented bool, level int) (string, bool) {
 	kind := e.Kind()
 	switch kind {
 	case KindSequence, KindSet:
-		var out strings.Builder
-		written := false
-		for _, field := range e.fields {
-			if field.isDefault {
-				continue
-			}
-			out.WriteString(xmlIndent(indented, level))
-			out.WriteString(writeXMLElement(xmlNameOfNamed(field.name, field.typ), field, indented, level))
-			written = true
-		}
-		return out.String(), written
+		return writeXMLFields(e, indented, level)
 	case KindSequenceOf, KindSetOf:
-		list := e.definition
-		own, itemName := false, ""
-		if list != nil {
-			own, itemName = itemIsItsOwnElement(list.ElementType), list.ElementName
-		}
-		var out strings.Builder
-		for _, item := range e.items {
-			// The alternative of a CHOICE starts its own line.
-			if !(own && item.Kind() == KindChoice) {
-				out.WriteString(xmlIndent(indented, level))
-			}
-			switch {
-			case own && item.Kind() == KindNull:
-				out.WriteString("<NULL/>") // alone, a NULL has no contents to stand for it
-			case own:
-				contents, _ := writeXMLValue(item, indented, level)
-				out.WriteString(contents)
-			case itemName != "":
-				out.WriteString(writeXMLElement(itemName, item, indented, level))
-			default:
-				out.WriteString(writeXMLElement(xmlNameOf(item.typ), item, indented, level))
-			}
-		}
-		return out.String(), len(e.items) > 0
+		return writeXMLItems(e, indented, level), len(e.items) > 0
 	case KindBoolean:
 		if read(e.Boolean()) {
 			return "<true/>", false
@@ -706,18 +737,7 @@ func writeXMLValue(e *Element, indented bool, level int) (string, bool) {
 	case KindNull:
 		return "", false
 	case KindReal:
-		number := read(e.Real())
-		switch {
-		case math.IsNaN(number):
-			return "<NOT-A-NUMBER/>", false
-		case math.IsInf(number, 1):
-			return "<PLUS-INFINITY/>", false
-		case math.IsInf(number, -1):
-			return "<MINUS-INFINITY/>", false
-		case number == 0 && math.Signbit(number):
-			return "-0", false
-		}
-		return realText(number), false
+		return xmlRealText(read(e.Real())), false
 	case KindBitString:
 		return read(e.Bits()).String(), false
 	case KindObjectIdentifier, KindRelativeOID:
@@ -725,6 +745,69 @@ func writeXMLValue(e *Element, indented bool, level int) (string, bool) {
 	case KindCharacterString, KindTime:
 		return xmlText(read(e.Text())), false
 	}
+	return writeXMLOther(e, kind, indented, level)
+}
+
+// writeXMLFields gives the components of a SEQUENCE or SET, each an element on its own line.
+func writeXMLFields(e *Element, indented bool, level int) (string, bool) {
+	var out strings.Builder
+	written := false
+	for _, field := range e.fields {
+		if field.isDefault {
+			continue
+		}
+		out.WriteString(xmlIndent(indented, level))
+		out.WriteString(writeXMLElement(xmlNameOfNamed(field.name, field.typ), field, indented, level))
+		written = true
+	}
+	return out.String(), written
+}
+
+// writeXMLItems gives the items of a SEQUENCE OF or SET OF.
+func writeXMLItems(e *Element, indented bool, level int) string {
+	list := e.definition
+	own, itemName := false, ""
+	if list != nil {
+		own, itemName = itemIsItsOwnElement(list.ElementType), list.ElementName
+	}
+	var out strings.Builder
+	for _, item := range e.items {
+		// The alternative of a CHOICE starts its own line.
+		if !(own && item.Kind() == KindChoice) {
+			out.WriteString(xmlIndent(indented, level))
+		}
+		switch {
+		case own && item.Kind() == KindNull:
+			out.WriteString("<NULL/>") // alone, a NULL has no contents to stand for it
+		case own:
+			contents, _ := writeXMLValue(item, indented, level)
+			out.WriteString(contents)
+		case itemName != "":
+			out.WriteString(writeXMLElement(itemName, item, indented, level))
+		default:
+			out.WriteString(writeXMLElement(xmlNameOf(item.typ), item, indented, level))
+		}
+	}
+	return out.String()
+}
+
+// xmlRealText gives a REAL as XML writes it: an empty element for the special values.
+func xmlRealText(number float64) string {
+	switch {
+	case math.IsNaN(number):
+		return "<NOT-A-NUMBER/>"
+	case math.IsInf(number, 1):
+		return "<PLUS-INFINITY/>"
+	case math.IsInf(number, -1):
+		return "<MINUS-INFINITY/>"
+	case number == 0 && math.Signbit(number):
+		return "-0"
+	}
+	return realText(number)
+}
+
+// writeXMLOther gives the contents of a CHOICE, an OCTET STRING, an ANY or an open type.
+func writeXMLOther(e *Element, kind TypeKind, indented bool, level int) (string, bool) {
 	if kind == KindChoice && e.hasChoice && e.chosen != nil {
 		return xmlIndent(indented, level) + writeXMLElement(xmlNameOfNamed(e.choice, e.chosen.typ), e.chosen, indented, level), true
 	}
@@ -808,16 +891,7 @@ func xmlHex(element *xmlElement, path string) []byte {
 	for i := range octets {
 		octet := 0
 		for k := 0; k < 2; k++ {
-			c := hex[i*2+k]
-			digit := -1
-			switch {
-			case c >= '0' && c <= '9':
-				digit = int(c - '0')
-			case c >= 'a' && c <= 'f':
-				digit = int(c-'a') + 10
-			case c >= 'A' && c <= 'F':
-				digit = int(c-'A') + 10
-			}
+			digit := xmlHexDigit(hex[i*2+k])
 			if digit < 0 {
 				panic(xmlError(element, path, "hexadecimal digits expected"))
 			}
@@ -826,6 +900,19 @@ func xmlHex(element *xmlElement, path string) []byte {
 		octets[i] = byte(octet)
 	}
 	return octets
+}
+
+// xmlHexDigit gives the value of a hexadecimal digit; -1 if it is not one.
+func xmlHexDigit(c rune) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
 }
 
 func digitsFrom(text string, start int) int {
@@ -878,22 +965,26 @@ func xmlNumber(text string) (float64, bool) {
 	if digits == 0 {
 		return 0, false
 	}
-	if pos < len(text) && (text[pos] == 'e' || text[pos] == 'E') {
-		pos++
-		if pos < len(text) && (text[pos] == '-' || text[pos] == '+') {
-			pos++
-		}
-		exponent := digitsFrom(text, pos)
-		if exponent == pos {
-			return 0, false
-		}
-		pos = exponent
-	}
-	if pos != len(text) {
+	pos, ok := skipExponent(text, pos)
+	if !ok || pos != len(text) {
 		return 0, false
 	}
 	value, _ := strconv.ParseFloat(text, 64) // out of range is an infinity, as elsewhere
 	return value, true
+}
+
+// skipExponent gives where the exponent written at a position ends, the position itself if there
+// is none. False for an exponent without digits.
+func skipExponent(text string, pos int) (int, bool) {
+	if pos >= len(text) || text[pos] != 'e' && text[pos] != 'E' {
+		return pos, true
+	}
+	pos++
+	if pos < len(text) && (text[pos] == '-' || text[pos] == '+') {
+		pos++
+	}
+	exponent := digitsFrom(text, pos)
+	return exponent, exponent != pos
 }
 
 type xmlToValues struct {
@@ -917,17 +1008,7 @@ func (x *xmlToValues) read(element *xmlElement, position *Type, path string, dep
 	case KindSequence, KindSet:
 		return x.fields(element, t, path, depth)
 	case KindSequenceOf, KindSetOf:
-		own := itemIsItsOwnElement(t.ElementType)
-		items := []any{}
-		for _, child := range element.elements() {
-			itemPath := fmt.Sprintf("%s[%d]", path, len(items))
-			if own {
-				items = append(items, x.item(child, t.ElementType, itemPath, depth+1))
-			} else {
-				items = append(items, x.read(child, t.ElementType, itemPath, depth+1))
-			}
-		}
-		return items
+		return x.items(element, t.ElementType, path, depth)
 	case KindChoice:
 		chosen := onlyChild(element, path)
 		if chosen == nil {
@@ -935,14 +1016,7 @@ func (x *xmlToValues) read(element *xmlElement, position *Type, path string, dep
 		}
 		return x.item(chosen, t, path, depth)
 	case KindBoolean:
-		// <true/> and <false/>; the text "true" and "false" of later editions is read too.
-		switch nameOrText(element, path) {
-		case "true", "1":
-			return true
-		case "false", "0":
-			return false
-		}
-		panic(xmlError(element, path, "<true/> or <false/> expected"))
+		return xmlBoolean(element, path)
 	case KindInteger:
 		// A number, or the name of a named number as an empty element.
 		if named := onlyChild(element, path); named != nil {
@@ -950,75 +1024,15 @@ func (x *xmlToValues) read(element *xmlElement, position *Type, path string, dep
 		}
 		return xmlInteger(element, trimText(element.value()), path)
 	case KindEnumerated:
-		// The item as an empty element, or as text; a number for an item of a later version.
-		item := nameOrText(element, path)
-		if item != "" && (item[0] >= '0' && item[0] <= '9' || item[0] == '-') {
-			return xmlInteger(element, item, path)
-		}
-		return item
+		return xmlEnumerated(element, path)
 	case KindNull:
-		// Empty; <NULL/> inside it is read too.
-		if trimText(element.value()) != "" {
-			panic(xmlError(element, path, "an empty element expected"))
-		}
-		for _, c := range element.elements() {
-			if c.name != "NULL" {
-				panic(xmlError(element, path, "an empty element expected"))
-			}
-		}
-		return nil
+		return xmlNull(element, path)
 	case KindReal:
-		text := nameOrText(element, path)
-		switch text {
-		case "PLUS-INFINITY", "INF":
-			return math.Inf(1)
-		case "MINUS-INFINITY", "-INF":
-			return math.Inf(-1)
-		case "NOT-A-NUMBER", "NaN":
-			return math.NaN()
-		case "-0":
-			return math.Copysign(0, -1)
-		}
-		if len(utf16.Encode([]rune(text))) <= 400 {
-			if number, ok := xmlNumber(text); ok {
-				return number
-			}
-		}
-		panic(xmlError(element, path, "a number expected"))
+		return xmlReal(element, path)
 	case KindBitString:
-		if element.hasElements() {
-			// Named bits, as empty elements: the bits that are set.
-			names := []string{}
-			for _, c := range element.elements() {
-				names = append(names, c.name)
-			}
-			return names
-		}
-		var bits []bool
-		for _, c := range element.value() {
-			if isTextSpace(c) {
-				continue
-			}
-			if c != '0' && c != '1' {
-				panic(xmlError(element, path, "binary digits expected"))
-			}
-			bits = append(bits, c == '1')
-		}
-		octets := make([]byte, (len(bits)+7)>>3)
-		for i, set := range bits {
-			if set {
-				octets[i>>3] |= 0x80 >> (i % 8)
-			}
-		}
-		return BitString{octets, len(octets)*8 - len(bits)}
+		return xmlBits(element, path)
 	case KindOctetString:
-		if element.hasElements() {
-			if inside := plainContained(position); inside != nil {
-				// OCTET STRING (CONTAINING Type): the value in it, as an element.
-				return x.ofFound(element, inside, position, path, depth, true)
-			}
-		}
-		return xmlHex(element, path)
+		return x.octets(element, position, path, depth)
 	case KindObjectIdentifier, KindRelativeOID, KindTime:
 		return xmlTextOf(element, path, "text")
 	case KindCharacterString:
@@ -1032,31 +1046,150 @@ func (x *xmlToValues) read(element *xmlElement, position *Type, path string, dep
 	return xmlHex(element, path)
 }
 
+// items reads the items of a SEQUENCE OF or SET OF, the elements inside its element.
+func (x *xmlToValues) items(element *xmlElement, itemType *Type, path string, depth int) []any {
+	own := itemIsItsOwnElement(itemType)
+	items := []any{}
+	for _, child := range element.elements() {
+		itemPath := fmt.Sprintf("%s[%d]", path, len(items))
+		if own {
+			items = append(items, x.item(child, itemType, itemPath, depth+1))
+		} else {
+			items = append(items, x.read(child, itemType, itemPath, depth+1))
+		}
+	}
+	return items
+}
+
+// xmlBoolean reads a BOOLEAN: <true/> and <false/>; the text "true" and "false" of later editions
+// is read too.
+func xmlBoolean(element *xmlElement, path string) bool {
+	switch nameOrText(element, path) {
+	case "true", "1":
+		return true
+	case "false", "0":
+		return false
+	}
+	panic(xmlError(element, path, "<true/> or <false/> expected"))
+}
+
+// xmlEnumerated reads an ENUMERATED: the item as an empty element, or as text; a number for an
+// item of a later version.
+func xmlEnumerated(element *xmlElement, path string) any {
+	item := nameOrText(element, path)
+	if item != "" && (item[0] >= '0' && item[0] <= '9' || item[0] == '-') {
+		return xmlInteger(element, item, path)
+	}
+	return item
+}
+
+// xmlNull reads a NULL: empty; <NULL/> inside it is read too.
+func xmlNull(element *xmlElement, path string) any {
+	if trimText(element.value()) != "" {
+		panic(xmlError(element, path, "an empty element expected"))
+	}
+	for _, c := range element.elements() {
+		if c.name != "NULL" {
+			panic(xmlError(element, path, "an empty element expected"))
+		}
+	}
+	return nil
+}
+
+// xmlReal reads a REAL: a number, or one of the special values as an empty element or as text.
+func xmlReal(element *xmlElement, path string) float64 {
+	text := nameOrText(element, path)
+	switch text {
+	case "PLUS-INFINITY", "INF":
+		return math.Inf(1)
+	case "MINUS-INFINITY", "-INF":
+		return math.Inf(-1)
+	case "NOT-A-NUMBER", "NaN":
+		return math.NaN()
+	case "-0":
+		return math.Copysign(0, -1)
+	}
+	if len(utf16.Encode([]rune(text))) <= 400 {
+		if number, ok := xmlNumber(text); ok {
+			return number
+		}
+	}
+	panic(xmlError(element, path, "a number expected"))
+}
+
+// xmlBits reads a BIT STRING: the names of the bits that are set, as empty elements, or binary
+// digits.
+func xmlBits(element *xmlElement, path string) any {
+	if element.hasElements() {
+		// Named bits, as empty elements: the bits that are set.
+		names := []string{}
+		for _, c := range element.elements() {
+			names = append(names, c.name)
+		}
+		return names
+	}
+	var bits []bool
+	for _, c := range element.value() {
+		if isTextSpace(c) {
+			continue
+		}
+		if c != '0' && c != '1' {
+			panic(xmlError(element, path, "binary digits expected"))
+		}
+		bits = append(bits, c == '1')
+	}
+	octets := make([]byte, (len(bits)+7)>>3)
+	for i, set := range bits {
+		if set {
+			octets[i>>3] |= 0x80 >> (i % 8)
+		}
+	}
+	return BitString{octets, len(octets)*8 - len(bits)}
+}
+
+// octets reads an OCTET STRING: hexadecimal digits, or the value its contents constraint says, as
+// an element.
+func (x *xmlToValues) octets(element *xmlElement, position *Type, path string, depth int) any {
+	if element.hasElements() {
+		if inside := plainContained(position); inside != nil {
+			// OCTET STRING (CONTAINING Type): the value in it, as an element.
+			return x.ofFound(element, inside, position, path, depth, true)
+		}
+	}
+	return xmlHex(element, path)
+}
+
+// xmlLater is a component whose type is said by another component: it is read after the others.
+type xmlLater struct {
+	component *Component
+	child     *xmlElement
+}
+
+// xmlComponent gives the component an element is of; nil for a component of a later version of an
+// extensible type, which there is nothing to read with.
+func xmlComponent(t *Type, child *xmlElement, path string) *Component {
+	for _, c := range t.Components {
+		if xmlNameOfNamed(c.Name, c.Type) == child.name {
+			return c
+		}
+	}
+	if t.IsExtensible {
+		return nil
+	}
+	panic(xmlError(child, path, fmt.Sprintf("<%s> is not a component of %v", unquoted(child.name), t)))
+}
+
 func (x *xmlToValues) fields(element *xmlElement, t *Type, path string, depth int) map[string]any {
 	fields := map[string]any{}
 	x.reading = append(x.reading, buildFrame{t, fields})
 	defer func() { x.reading = x.reading[:len(x.reading)-1] }()
-	type later struct {
-		component *Component
-		child     *xmlElement
-	}
-	var fromTable []later
+	var fromTable []xmlLater
 	for _, child := range element.elements() {
-		name := child.name
-		var component *Component
-		for _, c := range t.Components {
-			if xmlNameOfNamed(c.Name, c.Type) == name {
-				component = c
-				break
-			}
-		}
+		component := xmlComponent(t, child, path)
 		if component == nil {
-			// A component of a later version of an extensible type: nothing to read it with.
-			if t.IsExtensible {
-				continue
-			}
-			panic(xmlError(child, path, fmt.Sprintf("<%s> is not a component of %v", unquoted(name), t)))
+			continue
 		}
+		name := child.name
 		_, repeated := fields[component.Name]
 		for _, one := range fromTable {
 			repeated = repeated || one.component == component
@@ -1066,30 +1199,35 @@ func (x *xmlToValues) fields(element *xmlElement, t *Type, path string, depth in
 		}
 		if open, _ := tableOfComponent(component.Type); open != nil {
 			// Its type is said by another component: read after the others.
-			fromTable = append(fromTable, later{component, child})
+			fromTable = append(fromTable, xmlLater{component, child})
 			continue
 		}
 		fields[component.Name] = x.read(child, component.Type, path+"."+name, depth+1)
 	}
 	for _, one := range fromTable {
-		open, shape := tableOfComponent(one.component.Type)
-		found, _ := typeFromTable(open, func(reference *atReference) identified { return identifyIn(x.reading, reference) })
-		childPath := path + "." + one.component.Name
-		if shape == tableItems && found != nil {
-			elementType := one.component.Type.Resolve().ElementType
-			items := []any{}
-			for i, item := range one.child.elements() {
-				items = append(items, x.ofFound(item, found, elementType, fmt.Sprintf("%s[%d]", childPath, i), depth+2, false))
-			}
-			fields[one.component.Name] = items
-		} else {
-			if shape == tableItems {
-				found = nil
-			}
-			fields[one.component.Name] = x.ofFound(one.child, found, one.component.Type, childPath, depth+1, shape == tableContents)
-		}
+		x.fromTable(fields, one, path, depth)
 	}
 	return fields
+}
+
+// fromTable reads a component whose type is found in an object set, by the components read.
+func (x *xmlToValues) fromTable(fields map[string]any, one xmlLater, path string, depth int) {
+	open, shape := tableOfComponent(one.component.Type)
+	found, _ := typeFromTable(open, func(reference *atReference) identified { return identifyIn(x.reading, reference) })
+	childPath := path + "." + one.component.Name
+	if shape == tableItems && found != nil {
+		elementType := one.component.Type.Resolve().ElementType
+		items := []any{}
+		for i, item := range one.child.elements() {
+			items = append(items, x.ofFound(item, found, elementType, fmt.Sprintf("%s[%d]", childPath, i), depth+2, false))
+		}
+		fields[one.component.Name] = items
+		return
+	}
+	if shape == tableItems {
+		found = nil
+	}
+	fields[one.component.Name] = x.ofFound(one.child, found, one.component.Type, childPath, depth+1, shape == tableContents)
 }
 
 // ofFound reads a value whose type was found: the element inside, read with that type. Without a

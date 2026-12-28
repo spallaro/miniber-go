@@ -260,45 +260,8 @@ func implicitStringOf(position *Type) UniversalType {
 
 // fromElementInto sets a Go value to the value of an element.
 func fromElementInto(e *Element, target reflect.Value, path string) error {
-	switch target.Type() {
-	case nodeType:
-		if node, ok := e.value.(*Node); ok {
-			target.Set(reflect.ValueOf(node))
-		} else {
-			target.Set(reflect.ValueOf(e.node))
-		}
-		return nil
-	case elementType:
-		target.Set(reflect.ValueOf(e))
-		return nil
-	case bigIntType:
-		number, err := e.Integer()
-		if err != nil {
-			return err
-		}
-		target.Set(reflect.ValueOf(new(big.Int).Set(number)))
-		return nil
-	case timeType:
-		value, err := e.Time()
-		if err != nil {
-			return err
-		}
-		target.Set(reflect.ValueOf(value))
-		return nil
-	case bitsType:
-		bits, err := e.Bits()
-		if err != nil {
-			return err
-		}
-		target.Set(reflect.ValueOf(bits))
-		return nil
-	case bytesType:
-		octets, err := e.Bytes()
-		if err != nil {
-			return err
-		}
-		target.SetBytes(append([]byte{}, octets...))
-		return nil
+	if done, err := intoLibraryType(e, target); done {
+		return err
 	}
 	switch target.Kind() {
 	case reflect.Pointer:
@@ -316,25 +279,9 @@ func fromElementInto(e *Element, target reflect.Value, path string) error {
 		target.SetBool(value)
 		return nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		number, err := e.Integer()
-		if err != nil {
-			return err
-		}
-		if !number.IsInt64() || target.OverflowInt(number.Int64()) {
-			return parseErrorf("%s: %s is out of the range of its type, and doesn't fit %v.", path, shortNumber(number), target.Type())
-		}
-		target.SetInt(number.Int64())
-		return nil
+		return intInto(e, target, path)
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		number, err := e.Integer()
-		if err != nil {
-			return err
-		}
-		if !number.IsUint64() || target.OverflowUint(number.Uint64()) {
-			return parseErrorf("%s: %s is out of the range of its type, and doesn't fit %v.", path, shortNumber(number), target.Type())
-		}
-		target.SetUint(number.Uint64())
-		return nil
+		return uintInto(e, target, path)
 	case reflect.Float32, reflect.Float64:
 		number, err := e.Real()
 		if err != nil {
@@ -343,44 +290,123 @@ func fromElementInto(e *Element, target reflect.Value, path string) error {
 		target.SetFloat(number)
 		return nil
 	case reflect.String:
-		var text string
-		var err error
-		switch e.Kind() {
-		case KindObjectIdentifier, KindRelativeOID:
-			text, err = e.ObjectIdentifier()
-		case KindOctetString:
-			universal := implicitStringOf(e.typ)
-			if universal == NoUniversalType {
-				return notInto(e, target, path)
-			}
-			var octets []byte
-			if octets, err = e.Bytes(); err == nil {
-				text, err = NewNode(UniversalTag(universal), octets).ReadStringAs(universal)
-			}
-		default:
-			text, err = e.Text()
-		}
-		if err != nil {
-			return err
-		}
-		target.SetString(text)
-		return nil
+		return textInto(e, target, path)
 	case reflect.Slice:
-		if !isOfKind(e.Kind()) {
-			return notInto(e, target, path)
-		}
-		items := reflect.MakeSlice(target.Type(), len(e.items), len(e.items))
-		for i, item := range e.items {
-			if err := fromElementInto(item, items.Index(i), fmt.Sprintf("%s[%d]", path, i)); err != nil {
-				return err
-			}
-		}
-		target.Set(items)
-		return nil
+		return itemsInto(e, target, path)
 	case reflect.Struct:
 		return structFromElement(e, target, path)
 	}
 	return notInto(e, target, path)
+}
+
+// intoLibraryType sets a Go value that is of a type of the library, a *big.Int, a time or bytes;
+// false if it is of another type.
+func intoLibraryType(e *Element, target reflect.Value) (bool, error) {
+	switch target.Type() {
+	case nodeType:
+		if node, ok := e.value.(*Node); ok {
+			target.Set(reflect.ValueOf(node))
+		} else {
+			target.Set(reflect.ValueOf(e.node))
+		}
+	case elementType:
+		target.Set(reflect.ValueOf(e))
+	case bigIntType:
+		number, err := e.Integer()
+		if err != nil {
+			return true, err
+		}
+		target.Set(reflect.ValueOf(new(big.Int).Set(number)))
+	case timeType:
+		value, err := e.Time()
+		if err != nil {
+			return true, err
+		}
+		target.Set(reflect.ValueOf(value))
+	case bitsType:
+		bits, err := e.Bits()
+		if err != nil {
+			return true, err
+		}
+		target.Set(reflect.ValueOf(bits))
+	case bytesType:
+		octets, err := e.Bytes()
+		if err != nil {
+			return true, err
+		}
+		target.SetBytes(append([]byte{}, octets...))
+	default:
+		return false, nil
+	}
+	return true, nil
+}
+
+// intInto sets a signed integer to an INTEGER that fits it.
+func intInto(e *Element, target reflect.Value, path string) error {
+	number, err := e.Integer()
+	if err != nil {
+		return err
+	}
+	if !number.IsInt64() || target.OverflowInt(number.Int64()) {
+		return parseErrorf("%s: %s is out of the range of its type, and doesn't fit %v.", path, shortNumber(number), target.Type())
+	}
+	target.SetInt(number.Int64())
+	return nil
+}
+
+// uintInto sets an unsigned integer to an INTEGER that fits it.
+func uintInto(e *Element, target reflect.Value, path string) error {
+	number, err := e.Integer()
+	if err != nil {
+		return err
+	}
+	if !number.IsUint64() || target.OverflowUint(number.Uint64()) {
+		return parseErrorf("%s: %s is out of the range of its type, and doesn't fit %v.", path, shortNumber(number), target.Type())
+	}
+	target.SetUint(number.Uint64())
+	return nil
+}
+
+// textInto sets a string to the text of a string type, to a dotted OBJECT IDENTIFIER, or to the
+// text of an OCTET STRING tagged as a string.
+func textInto(e *Element, target reflect.Value, path string) error {
+	var text string
+	var err error
+	switch e.Kind() {
+	case KindObjectIdentifier, KindRelativeOID:
+		text, err = e.ObjectIdentifier()
+	case KindOctetString:
+		universal := implicitStringOf(e.typ)
+		if universal == NoUniversalType {
+			return notInto(e, target, path)
+		}
+		var octets []byte
+		if octets, err = e.Bytes(); err == nil {
+			text, err = NewNode(UniversalTag(universal), octets).ReadStringAs(universal)
+		}
+	default:
+		text, err = e.Text()
+	}
+	if err != nil {
+		return err
+	}
+	target.SetString(text)
+	return nil
+}
+
+// itemsInto sets a slice to the items of a SEQUENCE OF or SET OF.
+func itemsInto(e *Element, target reflect.Value, path string) error {
+	if !isOfKind(e.Kind()) {
+		return notInto(e, target, path)
+	}
+	items := reflect.MakeSlice(target.Type(), len(e.items), len(e.items))
+	for i, item := range e.items {
+		if err := fromElementInto(item, items.Index(i), fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			return err
+		}
+	}
+	target.Set(items)
+	return nil
 }
 
 func structFromElement(e *Element, target reflect.Value, path string) error {
@@ -389,60 +415,81 @@ func structFromElement(e *Element, target reflect.Value, path string) error {
 	case KindNull:
 		return nil
 	case KindChoice:
-		var unknown *Node
-		if !e.hasChoice && e.chosen != nil {
-			unknown, _ = e.chosen.value.(*Node) // of a later version of the type
-		}
-		for _, f := range fields {
-			switch {
-			case f.role == tagUnknown && unknown != nil:
-				return fromRaw(unknown, target.Field(f.index), path)
-			case f.role == "" && e.hasChoice && e.chosen != nil && f.name == e.choice:
-				return fromElementInto(e.chosen, target.Field(f.index), path+"."+f.name)
-			}
-		}
-		if e.hasChoice && e.chosen != nil {
-			return valueErrorf("%s: %v has no field for the alternative %s.", path, target.Type(), e.choice)
-		}
-		if unknown != nil {
-			return valueErrorf("%s: %v has no field for an alternative of a later version.", path, target.Type())
-		}
-		return parseErrorf("%s: no alternative chosen.", path)
+		return choiceInto(e, fields, target, path)
 	case KindSequence, KindSet:
-		for _, f := range fields {
-			field := target.Field(f.index)
-			if f.role == tagExtensions {
-				if len(e.unknownExtensions) > 0 {
-					if field.Type() != reflect.TypeOf([]*Node(nil)) {
-						return valueErrorf("%s: the field for the components of later versions must be a []*Node.", path)
-					}
-					field.Set(reflect.ValueOf(append([]*Node{}, e.unknownExtensions...)))
-				}
-				continue
-			}
-			component := e.Field(f.name)
-			if component == nil {
-				continue
-			}
-			inner := path + "." + f.name
-			if f.role == tagDecoded {
-				if err := decodedInto(component, field, inner); err != nil {
-					return err
-				}
-				continue
-			}
-			// A DEFAULT the library can't give as a value (one of a NULL, or a value it can't
-			// read): left out.
-			if component.isDefault && component.value == nil && component.node == nil {
-				continue
-			}
-			if err := fromElementInto(component, field, inner); err != nil {
-				return err
-			}
-		}
-		return nil
+		return componentsInto(e, fields, target, path)
 	}
 	return notInto(e, target, path)
+}
+
+// choiceInto sets the field of a struct that stands for the alternative chosen in a CHOICE.
+func choiceInto(e *Element, fields []typedField, target reflect.Value, path string) error {
+	var unknown *Node
+	if !e.hasChoice && e.chosen != nil {
+		unknown, _ = e.chosen.value.(*Node) // of a later version of the type
+	}
+	for _, f := range fields {
+		switch {
+		case f.role == tagUnknown && unknown != nil:
+			return fromRaw(unknown, target.Field(f.index), path)
+		case f.role == "" && e.hasChoice && e.chosen != nil && f.name == e.choice:
+			return fromElementInto(e.chosen, target.Field(f.index), path+"."+f.name)
+		}
+	}
+	if e.hasChoice && e.chosen != nil {
+		return valueErrorf("%s: %v has no field for the alternative %s.", path, target.Type(), e.choice)
+	}
+	if unknown != nil {
+		return valueErrorf("%s: %v has no field for an alternative of a later version.", path, target.Type())
+	}
+	return parseErrorf("%s: no alternative chosen.", path)
+}
+
+// componentsInto sets the fields of a struct that stand for the components of a SEQUENCE or SET.
+func componentsInto(e *Element, fields []typedField, target reflect.Value, path string) error {
+	for _, f := range fields {
+		field := target.Field(f.index)
+		if f.role == tagExtensions {
+			if err := extensionsInto(e, field, path); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := componentInto(e, f, field, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// extensionsInto sets the field for the components of later versions, if the value has any.
+func extensionsInto(e *Element, field reflect.Value, path string) error {
+	if len(e.unknownExtensions) == 0 {
+		return nil
+	}
+	if field.Type() != reflect.TypeOf([]*Node(nil)) {
+		return valueErrorf("%s: the field for the components of later versions must be a []*Node.", path)
+	}
+	field.Set(reflect.ValueOf(append([]*Node{}, e.unknownExtensions...)))
+	return nil
+}
+
+// componentInto sets a field to the component it stands for, if the value has it.
+func componentInto(e *Element, f typedField, field reflect.Value, path string) error {
+	component := e.Field(f.name)
+	if component == nil {
+		return nil
+	}
+	inner := path + "." + f.name
+	if f.role == tagDecoded {
+		return decodedInto(component, field, inner)
+	}
+	// A DEFAULT the library can't give as a value (one of a NULL, or a value it can't read): left
+	// out.
+	if component.isDefault && component.value == nil && component.node == nil {
+		return nil
+	}
+	return fromElementInto(component, field, inner)
 }
 
 func fromRaw(node *Node, target reflect.Value, path string) error {
@@ -538,72 +585,98 @@ func structToSchemaValue(v reflect.Value, position *Type, path string) (any, err
 	case KindNull:
 		return nil, nil
 	case KindChoice:
-		var chosen any
-		set := 0
-		for _, f := range fields {
-			field := v.Field(f.index)
-			if f.role == tagDecoded || isNilable(field.Kind()) && field.IsNil() || !isNilable(field.Kind()) && field.IsZero() {
-				continue
-			}
-			set++
-			if f.role == tagUnknown {
-				chosen = field.Interface()
-				continue
-			}
-			c := componentNamed(definition, f.name)
-			if c == nil {
-				return nil, valueErrorf("%s: %s is not an alternative of %v.", path, f.name, definition)
-			}
-			value, err := toSchemaValue(field, c.Type, path+"."+f.name)
-			if err != nil {
-				return nil, err
-			}
-			chosen = &Choice{c.Name, value}
-		}
-		if set != 1 {
-			return nil, valueErrorf("%s: one alternative must be set, found %d.", path, set)
-		}
-		return chosen, nil
+		return choiceOfStruct(v, fields, definition, path)
 	case KindSequence, KindSet:
-		values := &elementFields{}
-		for _, f := range fields {
-			field := v.Field(f.index)
-			if f.role == tagDecoded {
-				continue // not used to encode
+		return componentsOfStruct(v, fields, definition, path)
+	}
+	return nil, valueErrorf("%s: a value of %v can't be given as %v.", path, definition.Kind, v.Type())
+}
+
+// isUnset reports a field without a value: nil, or the zero value of a type that has no nil.
+func isUnset(field reflect.Value) bool {
+	if isNilable(field.Kind()) {
+		return field.IsNil()
+	}
+	return field.IsZero()
+}
+
+// choiceOfStruct gives the alternative of a CHOICE that the one field set in a struct stands for.
+func choiceOfStruct(v reflect.Value, fields []typedField, definition *Type, path string) (any, error) {
+	var chosen any
+	set := 0
+	for _, f := range fields {
+		field := v.Field(f.index)
+		if f.role == tagDecoded || isUnset(field) {
+			continue
+		}
+		set++
+		if f.role == tagUnknown {
+			chosen = field.Interface()
+			continue
+		}
+		c := componentNamed(definition, f.name)
+		if c == nil {
+			return nil, valueErrorf("%s: %s is not an alternative of %v.", path, f.name, definition)
+		}
+		value, err := toSchemaValue(field, c.Type, path+"."+f.name)
+		if err != nil {
+			return nil, err
+		}
+		chosen = &Choice{c.Name, value}
+	}
+	if set != 1 {
+		return nil, valueErrorf("%s: one alternative must be set, found %d.", path, set)
+	}
+	return chosen, nil
+}
+
+// componentsOfStruct gives the components of a SEQUENCE or SET that the fields of a struct stand
+// for.
+func componentsOfStruct(v reflect.Value, fields []typedField, definition *Type, path string) (any, error) {
+	values := &elementFields{}
+	for _, f := range fields {
+		field := v.Field(f.index)
+		if f.role == tagDecoded {
+			continue // not used to encode
+		}
+		if f.role == tagExtensions {
+			unknown, ok := field.Interface().([]*Node)
+			if !ok {
+				return nil, valueErrorf("%s: the field for the components of later versions must be a []*Node.", path)
 			}
-			if f.role == tagExtensions {
-				unknown, ok := field.Interface().([]*Node)
-				if !ok {
-					return nil, valueErrorf("%s: the field for the components of later versions must be a []*Node.", path)
-				}
-				values.unknown = append(values.unknown, unknown...)
-				continue
-			}
-			c := componentNamed(definition, f.name)
-			if c == nil {
-				return nil, valueErrorf("%s: %s is not a component of %v.", path, f.name, definition)
-			}
-			var value any
-			if isNilable(field.Kind()) && field.IsNil() {
-				// Not there. A slice that must be there is an empty one; anything else is missing,
-				// which encoding says.
-				if c.CanBeAbsent() || field.Kind() != reflect.Slice {
-					continue
-				}
-				value = []any{}
-				if field.Type() == bytesType {
-					value = []byte{}
-				}
-			} else {
-				var err error
-				if value, err = toSchemaValue(field, c.Type, path+"."+f.name); err != nil {
-					return nil, err
-				}
-			}
+			values.unknown = append(values.unknown, unknown...)
+			continue
+		}
+		c := componentNamed(definition, f.name)
+		if c == nil {
+			return nil, valueErrorf("%s: %s is not a component of %v.", path, f.name, definition)
+		}
+		value, there, err := componentOfField(field, c, path)
+		if err != nil {
+			return nil, err
+		}
+		if there {
 			values.names = append(values.names, c.Name)
 			values.values = append(values.values, value)
 		}
-		return values, nil
 	}
-	return nil, valueErrorf("%s: a value of %v can't be given as %v.", path, definition.Kind, v.Type())
+	return values, nil
+}
+
+// componentOfField gives the value of a component from its field; false if the field has no value
+// to encode.
+func componentOfField(field reflect.Value, c *Component, path string) (value any, there bool, err error) {
+	if !isNilable(field.Kind()) || !field.IsNil() {
+		value, err = toSchemaValue(field, c.Type, path+"."+c.Name)
+		return value, err == nil, err
+	}
+	// Not there. A slice that must be there is an empty one; anything else is missing, which
+	// encoding says.
+	if c.CanBeAbsent() || field.Kind() != reflect.Slice {
+		return nil, false, nil
+	}
+	if field.Type() == bytesType {
+		return []byte{}, true, nil
+	}
+	return []any{}, true, nil
 }

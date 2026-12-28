@@ -129,60 +129,66 @@ func TestLimitsHoldInTheContentsOfAString(t *testing.T) {
 			"Deep ::= SEQUENCE { w [0] EXPLICIT W }  "+
 			"Twice ::= SEQUENCE { a W, b W }"))
 	for _, options := range []DecodeOptions{0, CheckConstraints, RequireDER} {
-		decode := func(hex, typeName string, maxDepth, maxNodes int) (*Element, error) {
-			decoder := SchemaDecoder{Schema: schema, Options: options, MaxDepth: maxDepth, MaxNodes: maxNodes}
-			return decoder.Decode(octets(t, hex), mustType(t, schema, typeName))
-		}
-		items := func(element *Element, err error) int {
-			if err != nil || element.DefinedValue() == nil {
-				t.Fatalf("options %v: got %v", options, err)
-			}
-			return len(element.DefinedValue().Items())
-		}
-		// OCTET STRING { SEQUENCE { NULL, NULL, NULL } }: 1 node and 4 in the contents; 3 levels.
-		data := "04 08 30 06 05 00 05 00 05 00"
-		if items(decode(data, "W", 3, 5)) != 3 {
-			t.Error("three values expected")
-		}
-		_, err := decode(data, "W", 3, 4)
-		parseFails(t, err, "W: Maximum number of nodes (4) exceeded (offset 6).")
-		_, err = decode(data, "W", 2, 5)
-		parseFails(t, err, "W: Maximum nesting depth (2) exceeded (offset 0).")
-		_, err = decode(data, "W", 1, 5)
-		parseFails(t, err, "Maximum nesting depth (1) exceeded")
+		limitsHoldInTheContents(t, schema, options)
+	}
+}
 
-		// BIT STRING: the same, after the octet of the unused bits.
-		bits := "03 09 00 30 06 05 00 05 00 05 00"
-		if items(decode(bits, "B", 3, 5)) != 3 {
-			t.Error("three values expected")
+// limitsHoldInTheContents checks the limits of a decoder on what strings contain, with the options.
+func limitsHoldInTheContents(t *testing.T, schema *Schema, options DecodeOptions) {
+	t.Helper()
+	decode := func(hex, typeName string, maxDepth, maxNodes int) (*Element, error) {
+		decoder := SchemaDecoder{Schema: schema, Options: options, MaxDepth: maxDepth, MaxNodes: maxNodes}
+		return decoder.Decode(octets(t, hex), mustType(t, schema, typeName))
+	}
+	items := func(element *Element, err error) int {
+		if err != nil || element.DefinedValue() == nil {
+			t.Fatalf("options %v: got %v", options, err)
 		}
-		_, err = decode(bits, "B", 3, 4)
-		parseFails(t, err, "Maximum number of nodes (4) exceeded")
-		_, err = decode(bits, "B", 2, 5)
-		parseFails(t, err, "Maximum nesting depth (2) exceeded")
+		return len(element.DefinedValue().Items())
+	}
+	// OCTET STRING { SEQUENCE { NULL, NULL, NULL } }: 1 node and 4 in the contents; 3 levels.
+	data := "04 08 30 06 05 00 05 00 05 00"
+	if items(decode(data, "W", 3, 5)) != 3 {
+		t.Error("three values expected")
+	}
+	_, err := decode(data, "W", 3, 4)
+	parseFails(t, err, "W: Maximum number of nodes (4) exceeded (offset 6).")
+	_, err = decode(data, "W", 2, 5)
+	parseFails(t, err, "W: Maximum nesting depth (2) exceeded (offset 0).")
+	_, err = decode(data, "W", 1, 5)
+	parseFails(t, err, "Maximum nesting depth (1) exceeded")
 
-		// The level goes on from where the string is: SEQUENCE { [0] { OCTET STRING { SEQUENCE { NULL } } } }.
-		deep := "30 08 A0 06 04 04 30 02 05 00"
-		if element, err := decode(deep, "Deep", 5, 5); err != nil || element.Field("w").DefinedValue() == nil {
-			t.Errorf("got %v", err)
-		}
-		_, err = decode(deep, "Deep", 4, 5)
-		parseFails(t, err, "Maximum nesting depth (4) exceeded")
-		_, err = decode(deep, "Deep", 5, 4)
-		parseFails(t, err, "Maximum number of nodes (4) exceeded")
+	// BIT STRING: the same, after the octet of the unused bits.
+	bits := "03 09 00 30 06 05 00 05 00 05 00"
+	if items(decode(bits, "B", 3, 5)) != 3 {
+		t.Error("three values expected")
+	}
+	_, err = decode(bits, "B", 3, 4)
+	parseFails(t, err, "Maximum number of nodes (4) exceeded")
+	_, err = decode(bits, "B", 2, 5)
+	parseFails(t, err, "Maximum nesting depth (2) exceeded")
 
-		// The nodes of every string count together: 3 and 2 in each of the two.
-		twice := "30 0C 04 04 30 02 05 00 04 04 30 02 05 00"
-		if element, err := decode(twice, "Twice", 4, 7); err != nil || len(element.Fields()) != 2 {
-			t.Errorf("got %v", err)
-		}
-		_, err = decode(twice, "Twice", 4, 6)
-		parseFails(t, err, "Maximum number of nodes (6) exceeded")
+	// The level goes on from where the string is: SEQUENCE { [0] { OCTET STRING { SEQUENCE { NULL } } } }.
+	deep := "30 08 A0 06 04 04 30 02 05 00"
+	if element, err := decode(deep, "Deep", 5, 5); err != nil || element.Field("w").DefinedValue() == nil {
+		t.Errorf("got %v", err)
+	}
+	_, err = decode(deep, "Deep", 4, 5)
+	parseFails(t, err, "Maximum nesting depth (4) exceeded")
+	_, err = decode(deep, "Deep", 5, 4)
+	parseFails(t, err, "Maximum number of nodes (4) exceeded")
 
-		// Without limits given, those of Decode: 64 levels, nodes without a limit.
-		if items(decode(data, "W", 0, 0)) != 3 {
-			t.Error("three values expected")
-		}
+	// The nodes of every string count together: 3 and 2 in each of the two.
+	twice := "30 0C 04 04 30 02 05 00 04 04 30 02 05 00"
+	if element, err := decode(twice, "Twice", 4, 7); err != nil || len(element.Fields()) != 2 {
+		t.Errorf("got %v", err)
+	}
+	_, err = decode(twice, "Twice", 4, 6)
+	parseFails(t, err, "Maximum number of nodes (6) exceeded")
+
+	// Without limits given, those of Decode: 64 levels, nodes without a limit.
+	if items(decode(data, "W", 0, 0)) != 3 {
+		t.Error("three values expected")
 	}
 }
 
@@ -345,6 +351,13 @@ func TestMoreThanAMillionValuesInAText(t *testing.T) {
 	if element, err := schema.FromXML("<X>"+strings.Repeat("<NULL/>", 100000)+"</X>", "X", 0); err != nil || len(element.Items()) != 100000 {
 		t.Fatalf("got %v", err)
 	}
+	millionValuesOfJSON(t, schema)
+	millionElementsOfXML(t, schema)
+}
+
+// millionValuesOfJSON checks that JSON of a million values is read, and not of one more.
+func millionValuesOfJSON(t *testing.T, schema *Schema) {
+	t.Helper()
 	// The array and 999,999 numbers are a million values: the reader takes them, and not one more.
 	// (The values are not made into elements here: a million of them take seconds.)
 	json := "[" + strings.Repeat("1,", maxTextValues-2) + "1"
@@ -362,7 +375,11 @@ func TestMoreThanAMillionValuesInAText(t *testing.T) {
 		_, err = schema.FromJSON(json+",1", "X", 0)
 		parseFails(t, err, "Invalid JSON: more than 1000000 values")
 	})
+}
 
+// millionElementsOfXML checks that XML of a million elements is read, and not of one more.
+func millionElementsOfXML(t *testing.T, schema *Schema) {
+	t.Helper()
 	xml := "<X>" + strings.Repeat("<NULL/>", maxTextValues-1)
 	within(t, 15, func() {
 		if failure := catchParse(func() {
@@ -712,52 +729,29 @@ func strictFails(t *testing.T, hex string, options DecodeOptions, message string
 	}
 }
 
-func TestDecimalRealInDERAndCER(t *testing.T) {
-	realNode := func(text string) *Node { return NewNode(UniversalTag(TypeReal), append([]byte{0x03}, text...)) }
-	strictly := func(node *Node, options DecodeOptions) error {
-		data, err := Encode(BER, node)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = Decode(data, options)
-		return err
-	}
-	// The one form: mantissa, ".E", exponent, with nothing that can be left out.
-	for text, value := range map[string]float64{"1.E+0": 1, "-1.E+0": -1, "15.E-1": 1.5, "1.E1": 10, "25.E-2": 0.25, "-123.E10": -123e10} {
-		node := realNode(text)
-		if read, err := node.ReadReal(); err != nil || read != value {
-			t.Errorf("%s: got %v, %v", text, read, err)
-		}
-		for _, options := range []DecodeOptions{RequireDER, RequireCER} {
-			if err := strictly(node, options); err != nil {
-				t.Errorf("%s: %v", text, err)
-			}
-		}
-	}
-	const message = `a decimal REAL must be written as mantissa, ".E" and exponent, with no digit, sign or space that can be left out (11.3.2)`
-	for _, text := range []string{
-		"", "1", "1.5", "1.5E0", "1.E0", "1.E+1", "1.E-0", "+1.E+0", "10.E+0", "01.E+0", "0.E+0", "1.E01", "1.e+0", " 1.E+0", "1.E+0 ",
-		"1,E+0", "1.E", ".E+0", "-.E+0", "1.E+", "1.E--1", "NaN", "0x1.E+0",
-	} {
-		for _, options := range []DecodeOptions{RequireDER, RequireCER} {
-			if err := strictly(realNode(text), options); !isParseError(err) || !strings.Contains(err.Error(), message) {
-				t.Errorf("%q: got %v", text, err)
-			}
-		}
-	}
-	// NR1 and NR2 are not DER.
-	for _, form := range []byte{1, 2} {
-		node := NewNode(UniversalTag(TypeReal), append([]byte{form}, "1.E+0"...))
-		if err := strictly(node, RequireDER); !isParseError(err) || !strings.Contains(err.Error(), "a decimal REAL must use the NR3 form (11.3.2)") {
-			t.Errorf("got %v", err)
-		}
-	}
+// decimalReal gives a REAL with the text as its decimal form NR3, whatever the text is.
+func decimalReal(text string) *Node {
+	return NewNode(UniversalTag(TypeReal), append([]byte{0x03}, text...))
+}
 
+// decodedStrictly gives the error of decoding the node, written as BER, with the options.
+func decodedStrictly(t *testing.T, node *Node, options DecodeOptions) error {
+	t.Helper()
+	data, err := Encode(BER, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Decode(data, options)
+	return err
+}
+
+func TestDecimalRealInDERAndCER(t *testing.T) {
+	decimalRealsWithTheStrictRules(t)
 	// Without the strict rules, the numbers of ISO 6093 are read, and nothing else.
 	for text, value := range map[string]float64{
 		"1": 1, "+1": 1, "-1": -1, "  12": 12, "1.5": 1.5, "1,5": 1.5, ".5": 0.5, "5.": 5, "1E3": 1000, "1e-3": 0.001, "+1.5E+2": 150, "007": 7,
 	} {
-		if read, err := realNode(text).ReadReal(); err != nil || read != value {
+		if read, err := decimalReal(text).ReadReal(); err != nil || read != value {
 			t.Errorf("%q: got %v, %v", text, read, err)
 		}
 	}
@@ -765,8 +759,49 @@ func TestDecimalRealInDERAndCER(t *testing.T) {
 		"", " ", "1 ", "\t1", "1\n", "NaN", "Infinity", "-Infinity", "0x10", "1_0", "1,000.5", "1.5.2", "E5", "1E", "1E+", ".", "+", "1 2",
 		"\u00a01", strings.Repeat("1", 401),
 	} {
-		_, err := realNode(text).ReadReal()
+		_, err := decimalReal(text).ReadReal()
 		parseFails(t, err, "Invalid decimal REAL value (offset 0).")
+	}
+}
+
+// decimalRealsWithTheStrictRules checks the one decimal form of a REAL that DER and CER take.
+func decimalRealsWithTheStrictRules(t *testing.T) {
+	t.Helper()
+	canonicalDecimalRealsAreRead(t)
+	const message = `a decimal REAL must be written as mantissa, ".E" and exponent, with no digit, sign or space that can be left out (11.3.2)`
+	for _, text := range []string{
+		"", "1", "1.5", "1.5E0", "1.E0", "1.E+1", "1.E-0", "+1.E+0", "10.E+0", "01.E+0", "0.E+0", "1.E01", "1.e+0", " 1.E+0", "1.E+0 ",
+		"1,E+0", "1.E", ".E+0", "-.E+0", "1.E+", "1.E--1", "NaN", "0x1.E+0",
+	} {
+		for _, options := range []DecodeOptions{RequireDER, RequireCER} {
+			if err := decodedStrictly(t, decimalReal(text), options); !isParseError(err) || !strings.Contains(err.Error(), message) {
+				t.Errorf("%q: got %v", text, err)
+			}
+		}
+	}
+	// NR1 and NR2 are not DER.
+	for _, form := range []byte{1, 2} {
+		node := NewNode(UniversalTag(TypeReal), append([]byte{form}, "1.E+0"...))
+		if err := decodedStrictly(t, node, RequireDER); !isParseError(err) || !strings.Contains(err.Error(), "a decimal REAL must use the NR3 form (11.3.2)") {
+			t.Errorf("got %v", err)
+		}
+	}
+}
+
+// canonicalDecimalRealsAreRead checks that a REAL in the one decimal form is read, in DER and CER.
+func canonicalDecimalRealsAreRead(t *testing.T) {
+	t.Helper()
+	// The one form: mantissa, ".E", exponent, with nothing that can be left out.
+	for text, value := range map[string]float64{"1.E+0": 1, "-1.E+0": -1, "15.E-1": 1.5, "1.E1": 10, "25.E-2": 0.25, "-123.E10": -123e10} {
+		node := decimalReal(text)
+		if read, err := node.ReadReal(); err != nil || read != value {
+			t.Errorf("%s: got %v, %v", text, read, err)
+		}
+		for _, options := range []DecodeOptions{RequireDER, RequireCER} {
+			if err := decodedStrictly(t, node, options); err != nil {
+				t.Errorf("%s: %v", text, err)
+			}
+		}
 	}
 }
 

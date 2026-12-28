@@ -379,32 +379,9 @@ func (e *Element) String() string {
 func (e *Element) write(sb *strings.Builder, indent int) {
 	switch e.Kind() {
 	case KindSequence, KindSet:
-		sb.WriteString("{")
-		for i, field := range e.fields {
-			if i == 0 {
-				sb.WriteString("\n")
-			} else {
-				sb.WriteString(",\n")
-			}
-			sb.WriteString(strings.Repeat(" ", (indent+1)*2))
-			sb.WriteString(field.name)
-			sb.WriteString(" ")
-			field.write(sb, indent+1)
-		}
-		sb.WriteString("\n")
-		sb.WriteString(strings.Repeat(" ", indent*2))
-		sb.WriteString("}")
+		e.writeFields(sb, indent)
 	case KindSequenceOf, KindSetOf:
-		sb.WriteString("{")
-		for i, item := range e.items {
-			if i == 0 {
-				sb.WriteString(" ")
-			} else {
-				sb.WriteString(", ")
-			}
-			item.write(sb, indent)
-		}
-		sb.WriteString(" }")
+		e.writeItems(sb, indent)
 	case KindChoice:
 		if !e.hasChoice {
 			sb.WriteString("?")
@@ -422,6 +399,39 @@ func (e *Element) write(sb *strings.Builder, indent int) {
 			e.definedValue.write(sb, indent)
 		}
 	}
+}
+
+// writeFields writes the components of a SEQUENCE or a SET, one on each line.
+func (e *Element) writeFields(sb *strings.Builder, indent int) {
+	sb.WriteString("{")
+	for i, field := range e.fields {
+		if i == 0 {
+			sb.WriteString("\n")
+		} else {
+			sb.WriteString(",\n")
+		}
+		sb.WriteString(strings.Repeat(" ", (indent+1)*2))
+		sb.WriteString(field.name)
+		sb.WriteString(" ")
+		field.write(sb, indent+1)
+	}
+	sb.WriteString("\n")
+	sb.WriteString(strings.Repeat(" ", indent*2))
+	sb.WriteString("}")
+}
+
+// writeItems writes the items of a SEQUENCE OF or a SET OF, on one line.
+func (e *Element) writeItems(sb *strings.Builder, indent int) {
+	sb.WriteString("{")
+	for i, item := range e.items {
+		if i == 0 {
+			sb.WriteString(" ")
+		} else {
+			sb.WriteString(", ")
+		}
+		item.write(sb, indent)
+	}
+	sb.WriteString(" }")
 }
 
 // maxIntegerDigits is the number of characters an INTEGER can have as JSON or XML, written or

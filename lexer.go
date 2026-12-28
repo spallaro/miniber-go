@@ -110,185 +110,265 @@ func textOf(units []uint16) string {
 	return string(utf16.Decode(units))
 }
 
+// lexer holds the state of tokenize: the text, where it is in it, and the tokens found.
+type lexer struct {
+	text   []uint16
+	tokens []*token
+	pos    int
+	line   int
+	// Index of the first unit of the current line.
+	lineStart     int
+	lastTokenLine int
+	// Position of the token being read, and whether it is the first one on its line.
+	tokenLine   int
+	tokenColumn int
+	first       bool
+}
+
+// at gives the unit at index, or 0xffff for no character.
+func (x *lexer) at(index int) uint16 {
+	if index < len(x.text) {
+		return x.text[index]
+	}
+	return 0xffff // no character
+}
+
+// newLine notes that a new line starts after index.
+func (x *lexer) newLine(index int) {
+	x.line++
+	x.lineStart = index + 1
+}
+
+// add appends a token at the position of the token being read.
+func (x *lexer) add(kind tokenKind, value string) {
+	x.tokens = append(x.tokens, &token{kind, value, x.tokenLine, x.tokenColumn, x.first})
+}
+
+// failToken gives an error at the position of the token being read.
+func (x *lexer) failToken(message string) error {
+	return &SchemaError{Message: message, Line: x.tokenLine, Column: x.tokenColumn}
+}
+
 func tokenize(source string) ([]*token, error) {
-	text := utf16.Encode([]rune(source))
-	var tokens []*token
-	pos, line, lineStart, lastTokenLine := 0, 1, 0, 0
-	at := func(index int) uint16 {
-		if index < len(text) {
-			return text[index]
+	x := &lexer{text: utf16.Encode([]rune(source)), line: 1}
+	for x.pos < len(x.text) {
+		skipped, err := x.skipBlank()
+		if err != nil {
+			return nil, err
 		}
-		return 0xffff // no character
+		if skipped {
+			continue
+		}
+		if err := x.readToken(); err != nil {
+			return nil, err
+		}
 	}
-	newLine := func(index int) {
-		line++
-		lineStart = index + 1
+	x.tokens = append(x.tokens, &token{tokenEndOfText, "", x.line, x.pos - x.lineStart + 1, true})
+	return x.tokens, nil
+}
+
+// skipBlank passes over one white space character or one comment, and reports whether it did.
+func (x *lexer) skipBlank() (bool, error) {
+	c := x.text[x.pos]
+	// White space.
+	if c == '\n' {
+		x.newLine(x.pos)
+		x.pos++
+		return true, nil
 	}
-	fail := func(message string, errorLine, errorColumn int) error {
-		return &SchemaError{Message: message, Line: errorLine, Column: errorColumn}
+	if isSpaceUnit(c) {
+		x.pos++
+		return true, nil
 	}
-	for pos < len(text) {
-		c := text[pos]
-		// White space.
-		if c == '\n' {
-			newLine(pos)
-			pos++
-			continue
-		}
-		if isSpaceUnit(c) {
-			pos++
-			continue
-		}
-		// Comments: "--" up to the next "--" or the end of the line (12.6.3), "/* */" one inside
-		// the other (12.6.4).
-		if c == '-' && at(pos+1) == '-' {
-			pos += 2
-			for pos < len(text) && text[pos] != '\n' {
-				if text[pos] == '-' && at(pos+1) == '-' {
-					pos += 2
-					break
-				}
-				pos++
-			}
-			continue
-		}
-		if c == '/' && at(pos+1) == '*' {
-			depth := 0
-			startLine, startColumn := line, pos-lineStart+1
-			for {
-				if pos+1 >= len(text) {
-					return nil, fail("Comment not closed.", startLine, startColumn)
-				}
-				if text[pos] == '/' && text[pos+1] == '*' {
-					depth++
-					pos += 2
-				} else if text[pos] == '*' && text[pos+1] == '/' {
-					depth--
-					pos += 2
-				} else {
-					if text[pos] == '\n' {
-						newLine(pos)
-					}
-					pos++
-				}
-				if depth <= 0 {
-					break
-				}
-			}
-			continue
-		}
-		tokenLine, tokenColumn := line, pos-lineStart+1
-		first := tokenLine != lastTokenLine
-		lastTokenLine = tokenLine
-		add := func(kind tokenKind, value string) {
-			tokens = append(tokens, &token{kind, value, tokenLine, tokenColumn, first})
-		}
-		// Identifiers and references: a letter, then letters, digits and single hyphens, not
-		// ending with a hyphen.
-		if isLetterUnit(c) {
-			start := pos
-			pos++
-			for pos < len(text) {
-				d := text[pos]
-				if isLetterOrDigitUnit(d) {
-					pos++
-				} else if d == '-' && pos+1 < len(text) && text[pos+1] != '-' && isLetterOrDigitUnit(text[pos+1]) {
-					pos++
-				} else {
-					break
-				}
-			}
-			add(tokenIdentifier, textOf(text[start:pos]))
-			continue
-		}
-		if isDigitUnit(c) {
-			start := pos
-			for pos < len(text) && isDigitUnit(text[pos]) {
-				pos++
-			}
-			if pos-start > maxNumberDigits {
-				// Reading a number takes a time that grows with the square of its digits.
-				return nil, fail(fmt.Sprintf("A number of more than %d digits is not supported.", maxNumberDigits), tokenLine, tokenColumn)
-			}
-			add(tokenNumber, textOf(text[start:pos]))
-			continue
-		}
-		// "...", with "" for a quote; may be of more lines (12.14).
-		if c == '"' {
-			pos++
-			var value []uint16
-			for {
-				if pos >= len(text) {
-					return nil, fail("String not closed.", tokenLine, tokenColumn)
-				}
-				if text[pos] == '"' {
-					if at(pos+1) == '"' {
-						value = append(value, '"')
-						pos += 2
-						continue
-					}
-					pos++
-					break
-				}
-				if text[pos] == '\n' {
-					newLine(pos)
-				}
-				value = append(value, text[pos])
-				pos++
-			}
-			add(tokenCString, textOf(value))
-			continue
-		}
-		// 'bits'B and 'hex'H (12.10, 12.12), white space allowed inside.
-		if c == '\'' {
-			pos++
-			var digits []uint16
-			for pos < len(text) && text[pos] != '\'' {
-				if text[pos] == '\n' {
-					newLine(pos)
-				}
-				if !isSpaceUnit(text[pos]) {
-					digits = append(digits, text[pos])
-				}
-				pos++
-			}
-			if pos+1 >= len(text) {
-				return nil, fail("Binary or hexadecimal string not closed.", tokenLine, tokenColumn)
-			}
-			pos++
-			suffix := text[pos]
-			pos++
-			binary, hexadecimal := true, true
-			for _, d := range digits {
-				binary = binary && (d == '0' || d == '1')
-				hexadecimal = hexadecimal && isHexUnit(d)
-			}
-			switch {
-			case suffix == 'B' && binary:
-				add(tokenBString, textOf(digits))
-			case suffix == 'H' && hexadecimal:
-				add(tokenHString, strings.ToUpper(textOf(digits)))
-			default:
-				return nil, fail("Invalid binary or hexadecimal string.", tokenLine, tokenColumn)
-			}
-			continue
-		}
-		var symbol []uint16
-		for _, s := range multiCharSymbols {
-			if pos+len(s) <= len(text) && textOf(text[pos:pos+len(s)]) == textOf(s) {
-				symbol = s
-				break
-			}
-		}
-		if symbol == nil {
-			if c > 0x7f || !strings.ContainsRune("{}()[],;.|^<>@!:-*&=/", rune(c)) {
-				return nil, fail("Unexpected character '"+textOf(text[pos:pos+1])+"'.", tokenLine, tokenColumn)
-			}
-			symbol = text[pos : pos+1]
-		}
-		pos += len(symbol)
-		add(tokenSymbol, textOf(symbol))
+	// Comments: "--" up to the next "--" or the end of the line (12.6.3), "/* */" one inside
+	// the other (12.6.4).
+	if c == '-' && x.at(x.pos+1) == '-' {
+		x.skipLineComment()
+		return true, nil
 	}
-	tokens = append(tokens, &token{tokenEndOfText, "", line, pos - lineStart + 1, true})
-	return tokens, nil
+	if c == '/' && x.at(x.pos+1) == '*' {
+		return true, x.skipBlockComment()
+	}
+	return false, nil
+}
+
+// skipLineComment passes over a "--" comment, up to the next "--" or the end of the line.
+func (x *lexer) skipLineComment() {
+	x.pos += 2
+	for x.pos < len(x.text) && x.text[x.pos] != '\n' {
+		if x.text[x.pos] == '-' && x.at(x.pos+1) == '-' {
+			x.pos += 2
+			break
+		}
+		x.pos++
+	}
+}
+
+// skipBlockComment passes over a "/* */" comment and the ones inside it.
+func (x *lexer) skipBlockComment() error {
+	depth := 0
+	startLine, startColumn := x.line, x.pos-x.lineStart+1
+	for {
+		if x.pos+1 >= len(x.text) {
+			return &SchemaError{Message: "Comment not closed.", Line: startLine, Column: startColumn}
+		}
+		switch {
+		case x.text[x.pos] == '/' && x.text[x.pos+1] == '*':
+			depth++
+			x.pos += 2
+		case x.text[x.pos] == '*' && x.text[x.pos+1] == '/':
+			depth--
+			x.pos += 2
+		default:
+			if x.text[x.pos] == '\n' {
+				x.newLine(x.pos)
+			}
+			x.pos++
+		}
+		if depth <= 0 {
+			return nil
+		}
+	}
+}
+
+// readToken reads the token that starts at the current position.
+func (x *lexer) readToken() error {
+	c := x.text[x.pos]
+	x.tokenLine, x.tokenColumn = x.line, x.pos-x.lineStart+1
+	x.first = x.tokenLine != x.lastTokenLine
+	x.lastTokenLine = x.tokenLine
+	switch {
+	case isLetterUnit(c):
+		x.readIdentifier()
+		return nil
+	case isDigitUnit(c):
+		return x.readNumber()
+	case c == '"':
+		return x.readCString()
+	case c == '\'':
+		return x.readQuotedDigits()
+	}
+	return x.readSymbol(c)
+}
+
+// readIdentifier reads an identifier or reference: a letter, then letters, digits and single
+// hyphens, not ending with a hyphen.
+func (x *lexer) readIdentifier() {
+	start := x.pos
+	x.pos++
+	for x.pos < len(x.text) && x.inIdentifier(x.pos) {
+		x.pos++
+	}
+	x.add(tokenIdentifier, textOf(x.text[start:x.pos]))
+}
+
+// inIdentifier reports whether the unit at index goes on an identifier that started before it.
+func (x *lexer) inIdentifier(index int) bool {
+	d := x.text[index]
+	if isLetterOrDigitUnit(d) {
+		return true
+	}
+	return d == '-' && index+1 < len(x.text) && x.text[index+1] != '-' && isLetterOrDigitUnit(x.text[index+1])
+}
+
+// readNumber reads a number.
+func (x *lexer) readNumber() error {
+	start := x.pos
+	for x.pos < len(x.text) && isDigitUnit(x.text[x.pos]) {
+		x.pos++
+	}
+	if x.pos-start > maxNumberDigits {
+		// Reading a number takes a time that grows with the square of its digits.
+		return x.failToken(fmt.Sprintf("A number of more than %d digits is not supported.", maxNumberDigits))
+	}
+	x.add(tokenNumber, textOf(x.text[start:x.pos]))
+	return nil
+}
+
+// readCString reads "...", with "" for a quote; it may be of more lines (12.14).
+func (x *lexer) readCString() error {
+	x.pos++
+	var value []uint16
+	for {
+		if x.pos >= len(x.text) {
+			return x.failToken("String not closed.")
+		}
+		if x.text[x.pos] == '"' {
+			if x.at(x.pos+1) == '"' {
+				value = append(value, '"')
+				x.pos += 2
+				continue
+			}
+			x.pos++
+			break
+		}
+		if x.text[x.pos] == '\n' {
+			x.newLine(x.pos)
+		}
+		value = append(value, x.text[x.pos])
+		x.pos++
+	}
+	x.add(tokenCString, textOf(value))
+	return nil
+}
+
+// readUpToQuote gives what is before the next "'", or the end of the text, without white space.
+func (x *lexer) readUpToQuote() []uint16 {
+	var digits []uint16
+	for x.pos < len(x.text) && x.text[x.pos] != '\'' {
+		if x.text[x.pos] == '\n' {
+			x.newLine(x.pos)
+		}
+		if !isSpaceUnit(x.text[x.pos]) {
+			digits = append(digits, x.text[x.pos])
+		}
+		x.pos++
+	}
+	return digits
+}
+
+// readQuotedDigits reads 'bits'B and 'hex'H (12.10, 12.12), white space allowed inside.
+func (x *lexer) readQuotedDigits() error {
+	x.pos++
+	digits := x.readUpToQuote()
+	if x.pos+1 >= len(x.text) {
+		return x.failToken("Binary or hexadecimal string not closed.")
+	}
+	x.pos++
+	suffix := x.text[x.pos]
+	x.pos++
+	binary, hexadecimal := true, true
+	for _, d := range digits {
+		binary = binary && (d == '0' || d == '1')
+		hexadecimal = hexadecimal && isHexUnit(d)
+	}
+	switch {
+	case suffix == 'B' && binary:
+		x.add(tokenBString, textOf(digits))
+	case suffix == 'H' && hexadecimal:
+		x.add(tokenHString, strings.ToUpper(textOf(digits)))
+	default:
+		return x.failToken("Invalid binary or hexadecimal string.")
+	}
+	return nil
+}
+
+// readSymbol reads a symbol of more characters, or the single character c.
+func (x *lexer) readSymbol(c uint16) error {
+	var symbol []uint16
+	for _, s := range multiCharSymbols {
+		if x.pos+len(s) <= len(x.text) && textOf(x.text[x.pos:x.pos+len(s)]) == textOf(s) {
+			symbol = s
+			break
+		}
+	}
+	if symbol == nil {
+		if c > 0x7f || !strings.ContainsRune("{}()[],;.|^<>@!:-*&=/", rune(c)) {
+			return x.failToken("Unexpected character '" + textOf(x.text[x.pos:x.pos+1]) + "'.")
+		}
+		symbol = x.text[x.pos : x.pos+1]
+	}
+	x.pos += len(symbol)
+	x.add(tokenSymbol, textOf(symbol))
+	return nil
 }

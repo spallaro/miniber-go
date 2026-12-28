@@ -16,6 +16,14 @@ func command(args ...string) (code int, out, errors string) {
 	return code, o.String(), e.String()
 }
 
+// writeText writes a file of the test.
+func writeText(t *testing.T, name, text string) {
+	t.Helper()
+	if err := os.WriteFile(name, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestToolSaysWhatIsWrong(t *testing.T) {
 	folder := t.TempDir()
 	empty := filepath.Join(folder, "empty")
@@ -23,13 +31,9 @@ func TestToolSaysWhatIsWrong(t *testing.T) {
 		t.Fatal(err)
 	}
 	bad := filepath.Join(folder, "bad.asn")
-	if err := os.WriteFile(bad, []byte("M DEFINITIONS ::= BEGIN A ::= END"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeText(t, bad, "M DEFINITIONS ::= BEGIN A ::= END")
 	good := filepath.Join(folder, "good.asn")
-	if err := os.WriteFile(good, []byte("M DEFINITIONS ::= BEGIN A ::= INTEGER END"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeText(t, good, "M DEFINITIONS ::= BEGIN A ::= INTEGER END")
 	out := filepath.Join(folder, "out")
 	for _, c := range []struct {
 		args []string
@@ -59,8 +63,12 @@ func TestToolSaysWhatIsWrong(t *testing.T) {
 			t.Errorf("%v: exit %d, said %q, errors %q", args, code, said, errors)
 		}
 	}
+	folderStandsForItsModules(t, folder, bad)
+}
 
-	// The package takes the name of the folder; a folder stands for its modules.
+// folderStandsForItsModules checks that the package takes the name of the folder, and that a
+// folder stands for its modules; bad is the module with errors in the folder.
+func folderStandsForItsModules(t *testing.T, folder, bad string) {
 	target := filepath.Join(folder, "My Types-2")
 	code, said, errors := command("generate", folder, "--out", target, "--int64", "--import", "example.com/miniber")
 	if code != 1 || !strings.Contains(errors, "error: ") {
@@ -263,9 +271,33 @@ func TestGeneratedCodeCompilesAndWorks(t *testing.T) {
 		t.Fatal(err)
 	}
 	testdata := filepath.Join(library, "testdata")
-	modules := filepath.Join(testdata, "Asn1Modules")
 	work := t.TempDir()
 
+	generateAllModules(t, testdata, work)
+	writeText(t, filepath.Join(work, "all", "all_test.go"), generatedTest)
+	generateOddModules(t, work)
+	module := "module generated\n\ngo 1.23\n\nrequire github.com/spallaro/miniber-go/v4 v4.0.0\n\nreplace github.com/spallaro/miniber-go/v4 => " +
+		filepath.ToSlash(library) + "\n"
+	writeText(t, filepath.Join(work, "go.mod"), module)
+	for _, args := range [][]string{{"vet", "./..."}, {"test", "-count=1", "./..."}} {
+		run := exec.Command(goCommand, args...)
+		run.Dir = work
+		run.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOWORK=off", "GOPROXY=off", "MINIBER_TESTDATA="+filepath.ToSlash(testdata))
+		if output, err := run.CombinedOutput(); err != nil {
+			t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, output)
+		}
+	}
+	for _, folder := range []string{"all", "all64", "odd"} {
+		run := exec.Command("gofmt", "-l", filepath.Join(work, folder))
+		if output, err := run.CombinedOutput(); err == nil && len(bytes.TrimSpace(output)) > 0 {
+			t.Errorf("files that are not as gofmt writes them:\n%s", output)
+		}
+	}
+}
+
+// generateAllModules writes the Go of all the modules of the tests, with and without --int64.
+func generateAllModules(t *testing.T, testdata, work string) {
+	modules := filepath.Join(testdata, "Asn1Modules")
 	for _, variant := range []struct {
 		folder string
 		extra  []string
@@ -285,17 +317,16 @@ func TestGeneratedCodeCompilesAndWorks(t *testing.T) {
 			}
 		}
 	}
-	if err := os.WriteFile(filepath.Join(work, "all", "all_test.go"), []byte(generatedTest), 0o644); err != nil {
-		t.Fatal(err)
-	}
+}
+
+// generateOddModules writes the Go of the modules that are not usual, with its test.
+func generateOddModules(t *testing.T, work string) {
 	odd := filepath.Join(work, "oddmodules")
 	if err := os.Mkdir(odd, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	for name, text := range oddModules {
-		if err := os.WriteFile(filepath.Join(odd, name), []byte(text), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeText(t, filepath.Join(odd, name), text)
 	}
 	target := filepath.Join(work, "odd")
 	if code, said, errors := command("generate", odd, "--out", target); code != 0 || said != "4 files written in "+target+".\n" || errors != "" {
@@ -306,28 +337,7 @@ func TestGeneratedCodeCompilesAndWorks(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(target, "odd_test.go"), []byte(oddTest), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	module := "module generated\n\ngo 1.23\n\nrequire github.com/spallaro/miniber-go/v4 v4.0.0\n\nreplace github.com/spallaro/miniber-go/v4 => " +
-		filepath.ToSlash(library) + "\n"
-	if err := os.WriteFile(filepath.Join(work, "go.mod"), []byte(module), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for _, args := range [][]string{{"vet", "./..."}, {"test", "-count=1", "./..."}} {
-		run := exec.Command(goCommand, args...)
-		run.Dir = work
-		run.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOWORK=off", "GOPROXY=off", "MINIBER_TESTDATA="+filepath.ToSlash(testdata))
-		if output, err := run.CombinedOutput(); err != nil {
-			t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, output)
-		}
-	}
-	for _, folder := range []string{"all", "all64", "odd"} {
-		run := exec.Command("gofmt", "-l", filepath.Join(work, folder))
-		if output, err := run.CombinedOutput(); err == nil && len(bytes.TrimSpace(output)) > 0 {
-			t.Errorf("files that are not as gofmt writes them:\n%s", output)
-		}
-	}
+	writeText(t, filepath.Join(target, "odd_test.go"), oddTest)
 }
 
 // What can't be written is said with the name of the folder or of the file.

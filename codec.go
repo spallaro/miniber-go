@@ -136,21 +136,28 @@ func checkContainedSubtypes(schema *Schema, types []*Type) {
 		included = addContained(constraintOf(schema, t), included[:0])
 		for _, contained := range included {
 			// Through the references, to the type the name stands for.
-			named := findTypeFrom(schema, contained.typeName, contained.module)
-			for guard := 0; named != nil && guard < 1000; guard++ {
-				if named == t {
-					panic(&SchemaError{
-						fmt.Sprintf("The constraint %s includes the type it is written for.", shortText(t.Constraint)),
-						t.Module.Name, t.Line, t.Column,
-					})
-				}
-				if named.Kind != KindReference {
-					break
-				}
-				named = named.Target
+			if standsFor(findTypeFrom(schema, contained.typeName, contained.module), t) {
+				panic(&SchemaError{
+					fmt.Sprintf("The constraint %s includes the type it is written for.", shortText(t.Constraint)),
+					t.Module.Name, t.Line, t.Column,
+				})
 			}
 		}
 	}
+}
+
+// standsFor reports whether a name stands for the type, itself or through the references.
+func standsFor(named, t *Type) bool {
+	for guard := 0; named != nil && guard < 1000; guard++ {
+		if named == t {
+			return true
+		}
+		if named.Kind != KindReference {
+			return false
+		}
+		named = named.Target
+	}
+	return false
 }
 
 // ---------------------------------------------------------------
@@ -231,71 +238,13 @@ func integerKey(key any) (*big.Int, bool) {
 // true if the set has no object for the values, and is not extensible.
 func typeFromTable(open *Type, identify func(*atReference) identified) (found *Type, unknown bool) {
 	set := open.ObjectSet
-	type condition struct {
-		field *ClassField
-		key   any
+	// Most tables have one identifying component: no allocation for them.
+	var few [2]tableCondition
+	conditions, ok := tableConditions(open, identify, few[:0])
+	if !ok {
+		return nil, false
 	}
-	var conditions []condition
-	for _, reference := range open.atComponents {
-		given := identify(reference)
-		key := given.key
-		if element, ok := key.(*Element); ok {
-			key = element.Value()
-		}
-		if key == nil {
-			return nil, false
-		}
-		// The field the identifying component is of (EXTENSION.&id); for one component alone,
-		// otherwise the UNIQUE field of the class.
-		var keyField *ClassField
-		identifying := given.typ
-		for guard := 0; identifying != nil && keyField == nil && guard < 1000; guard++ {
-			keyField = identifying.ClassField
-			if identifying.Kind != KindReference {
-				break
-			}
-			identifying = identifying.Target
-		}
-		if keyField == nil || keyField.Kind != FieldFixedTypeValue || set.Class.Field(keyField.Name) != keyField {
-			keyField = nil
-			if len(open.atComponents) == 1 {
-				for _, f := range set.Class.Fields {
-					if f.IsUnique {
-						keyField = f
-						break
-					}
-				}
-			}
-		}
-		if keyField == nil {
-			return nil, false
-		}
-		conditions = append(conditions, condition{keyField, key})
-	}
-	var object *Object
-	for _, item := range set.Objects {
-		all := true
-		for _, c := range conditions {
-			var value *Value
-			if setting := item.Get(c.field.Name); setting != nil {
-				value = setting.Value
-			}
-			matches := false
-			if text, ok := c.key.(string); ok {
-				matches = value != nil && value.ObjectIdentifier != "" && value.ObjectIdentifier == text
-			} else if number, ok := integerKey(c.key); ok {
-				matches = value != nil && value.Number != nil && value.Number.Cmp(number) == 0
-			}
-			if !matches {
-				all = false
-				break
-			}
-		}
-		if all {
-			object = item
-			break
-		}
-	}
+	object := objectMeeting(set, conditions)
 	if object == nil {
 		return nil, !set.IsExtensible
 	}
@@ -312,6 +261,94 @@ func typeFromTable(open *Type, identify func(*atReference) identified) (found *T
 		return setting.Type, false
 	}
 	return nil, false
+}
+
+// tableCondition is a field of the class and the value an object must give for it.
+type tableCondition struct {
+	field *ClassField
+	key   any
+}
+
+// tableConditions adds to conditions what the identifying components ask of the object; false if
+// one of them has no value, or no field of the class.
+func tableConditions(open *Type, identify func(*atReference) identified, conditions []tableCondition) ([]tableCondition, bool) {
+	for _, reference := range open.atComponents {
+		given := identify(reference)
+		key := given.key
+		if element, ok := key.(*Element); ok {
+			key = element.Value()
+		}
+		if key == nil {
+			return nil, false
+		}
+		keyField := keyFieldOf(open, given.typ)
+		if keyField == nil {
+			return nil, false
+		}
+		conditions = append(conditions, tableCondition{keyField, key})
+	}
+	return conditions, true
+}
+
+// keyFieldOf gives the field the identifying component is of (EXTENSION.&id); for one component
+// alone, otherwise the UNIQUE field of the class.
+func keyFieldOf(open, identifying *Type) *ClassField {
+	set := open.ObjectSet
+	var keyField *ClassField
+	for guard := 0; identifying != nil && keyField == nil && guard < 1000; guard++ {
+		keyField = identifying.ClassField
+		if identifying.Kind != KindReference {
+			break
+		}
+		identifying = identifying.Target
+	}
+	if keyField != nil && keyField.Kind == FieldFixedTypeValue && set.Class.Field(keyField.Name) == keyField {
+		return keyField
+	}
+	if len(open.atComponents) != 1 {
+		return nil
+	}
+	for _, f := range set.Class.Fields {
+		if f.IsUnique {
+			return f
+		}
+	}
+	return nil
+}
+
+// objectMeeting gives the first object of the set that meets all the conditions.
+func objectMeeting(set *ObjectSet, conditions []tableCondition) *Object {
+	for _, item := range set.Objects {
+		if meetsAll(item, conditions) {
+			return item
+		}
+	}
+	return nil
+}
+
+// meetsAll reports whether the object gives, for each field, the value asked for.
+func meetsAll(item *Object, conditions []tableCondition) bool {
+	for _, c := range conditions {
+		var value *Value
+		if setting := item.Get(c.field.Name); setting != nil {
+			value = setting.Value
+		}
+		if !isTheKey(value, c.key) {
+			return false
+		}
+	}
+	return true
+}
+
+// isTheKey reports whether the value of a field is the OBJECT IDENTIFIER or the INTEGER of a key.
+func isTheKey(value *Value, key any) bool {
+	if text, ok := key.(string); ok {
+		return value != nil && value.ObjectIdentifier != "" && value.ObjectIdentifier == text
+	}
+	if number, ok := integerKey(key); ok {
+		return value != nil && value.Number != nil && value.Number.Cmp(number) == 0
+	}
+	return false
 }
 
 // buildFrame is a SEQUENCE or SET being built, with the values given for its components.
@@ -350,27 +387,7 @@ func identifyIn(frames []buildFrame, reference *atReference) identified {
 		if component == nil || !given {
 			continue
 		}
-		t := component.Type
-		for k := 1; k < len(reference.path) && value != nil; k++ {
-			name := reference.path[k]
-			inner := componentNamed(t.Resolve(), name)
-			switch held := value.(type) {
-			case *Element:
-				value = nil
-				if field := held.Field(name); field != nil {
-					value = field
-				}
-			case map[string]any:
-				value = held[name]
-			default:
-				value = nil
-			}
-			if inner == nil {
-				value = nil
-				break
-			}
-			t = inner.Type
-		}
+		value, t := followPath(reference.path, value, component.Type)
 		if element, ok := value.(*Element); ok && element == nil {
 			value = nil
 		}
@@ -379,6 +396,34 @@ func identifyIn(frames []buildFrame, reference *atReference) identified {
 		}
 	}
 	return identified{}
+}
+
+// followPath follows the rest of the path of a reference inside a value, and gives the value at
+// its end with its type; no value if the path can't be followed.
+func followPath(path []string, value any, t *Type) (any, *Type) {
+	for k := 1; k < len(path) && value != nil; k++ {
+		name := path[k]
+		inner := componentNamed(t.Resolve(), name)
+		value = heldUnder(value, name)
+		if inner == nil {
+			return nil, t
+		}
+		t = inner.Type
+	}
+	return value, t
+}
+
+// heldUnder gives the value a SEQUENCE or SET value holds for a component; nil if it holds none.
+func heldUnder(value any, name string) any {
+	switch held := value.(type) {
+	case *Element:
+		if field := held.Field(name); field != nil {
+			return field
+		}
+	case map[string]any:
+		return held[name]
+	}
+	return nil
 }
 
 // plainContained gives the type of a contents constraint that needs nothing else to be known:
@@ -451,18 +496,7 @@ func firstTags(schema *Schema, t *Type, depth int) map[int]bool {
 	}
 	switch t.Kind {
 	case KindChoice:
-		all := map[int]bool{}
-		for _, c := range t.Components {
-			// Found once for each type: an alternative can be the type of many others.
-			set := cachedFirstTags(schema, c.Type, depth+1)
-			if set.any {
-				return nil
-			}
-			for tag := range set.tags {
-				all[tag] = true
-			}
-		}
-		return all
+		return choiceFirstTags(schema, t, depth)
 	case KindAny, KindOpenType:
 		return nil
 	}
@@ -470,6 +504,22 @@ func firstTags(schema *Schema, t *Type, depth int) map[int]bool {
 		return map[int]bool{tagKey(UniversalTag(t.UniversalType)): true}
 	}
 	return nil
+}
+
+// choiceFirstTags gives the tags of all the alternatives of a CHOICE; nil if one can be any tag.
+func choiceFirstTags(schema *Schema, t *Type, depth int) map[int]bool {
+	all := map[int]bool{}
+	for _, c := range t.Components {
+		// Found once for each type: an alternative can be the type of many others.
+		set := cachedFirstTags(schema, c.Type, depth+1)
+		if set.any {
+			return nil
+		}
+		for tag := range set.tags {
+			all[tag] = true
+		}
+	}
+	return all
 }
 
 // canStart reports whether a value of the type can start with the node. The tags are computed
@@ -576,25 +626,62 @@ func defaultInput(position *Type, value *Value, depth int) any {
 	if t == nil || depth > maxDefaultDepth {
 		return notAValue
 	}
-	isName := value.Kind == ValueIdentifier
-	if isName && (t.Kind == KindInteger || t.Kind == KindEnumerated) {
-		for _, n := range t.NamedNumbers {
-			if n.Name == value.Text {
-				return value.Text
-			}
-		}
+	if isNamedNumberOf(t, value) {
+		return value.Text
 	}
-	if isName && value.referenced != nil {
+	if value.Kind == ValueIdentifier && value.referenced != nil {
 		return defaultInput(position, value.referenced.Value, depth+1)
 	}
 	switch t.Kind {
 	case KindReal:
 		return realInput(value)
 	case KindNull:
-		if value.Kind == ValueNull {
-			return nil
-		}
+		return nullInput(value)
+	case KindSequence, KindSet:
+		return fieldsInput(t, value, depth)
+	case KindSequenceOf, KindSetOf:
+		return itemsInput(t, value, depth)
+	case KindChoice:
+		return choiceInput(t, value, depth)
+	}
+	if written := writtenInput(t, value); written != nil {
+		return written
+	}
+	if isArcsOf(t, value) {
+		return arcsInput(t, value)
+	}
+	simple, _ := defaultValueOf(t, value)
+	if simple == nil {
 		return notAValue
+	}
+	return simple
+}
+
+// isNamedNumberOf reports whether a value is the name of a number of an INTEGER or ENUMERATED type.
+func isNamedNumberOf(t *Type, value *Value) bool {
+	if value.Kind != ValueIdentifier || (t.Kind != KindInteger && t.Kind != KindEnumerated) {
+		return false
+	}
+	for _, n := range t.NamedNumbers {
+		if n.Name == value.Text {
+			return true
+		}
+	}
+	return false
+}
+
+// nullInput gives the value of a NULL: nil.
+func nullInput(value *Value) any {
+	if value.Kind == ValueNull {
+		return nil
+	}
+	return notAValue
+}
+
+// writtenInput gives the values the encoder takes as they are written: a time, a RELATIVE-OID, an
+// OCTET STRING in bits. Nil if the value is not one of these.
+func writtenInput(t *Type, value *Value) any {
+	switch t.Kind {
 	case KindTime:
 		if value.Kind == ValueString {
 			return value.Text // as written
@@ -604,90 +691,105 @@ func defaultInput(position *Type, value *Value, depth int) any {
 			return value.ObjectIdentifier
 		}
 	case KindOctetString:
-		if bits := value.Text; value.Kind == ValueBinaryString && len(bits)%8 == 0 {
-			octets := make([]byte, len(bits)/8)
-			for i := 0; i < len(bits); i++ {
-				if bits[i] == '1' {
-					octets[i>>3] |= 0x80 >> (i % 8)
-				}
-			}
-			return octets
+		if value.Kind == ValueBinaryString && len(value.Text)%8 == 0 {
+			return octetsOfBits(value.Text)
 		}
-	case KindSequence, KindSet:
-		// { name value, name value }
-		if value.Kind != ValueBraces || len(value.Elements)%2 != 0 {
-			return notAValue
-		}
-		fields := map[string]any{}
-		for i := 0; i < len(value.Elements); i += 2 {
-			name := value.Elements[i]
-			var c *Component
-			if name.Kind == ValueIdentifier {
-				c = componentNamed(t, name.Text)
-			}
-			if c == nil {
-				return notAValue
-			}
-			if _, twice := fields[c.Name]; twice {
-				return notAValue
-			}
-			field := defaultInput(c.Type, value.Elements[i+1], depth+1)
-			if field == notAValue {
-				return notAValue
-			}
-			fields[c.Name] = field
-		}
-		return fields
-	case KindSequenceOf, KindSetOf:
-		if value.Kind != ValueBraces || t.ElementType == nil {
-			return notAValue
-		}
-		items := []any{}
-		for _, item := range value.Elements {
-			one := defaultInput(t.ElementType, item, depth+1)
-			if one == notAValue {
-				return notAValue
-			}
-			items = append(items, one)
-		}
-		return items
-	case KindChoice:
-		if value.Kind != ValueChoice || len(value.Elements) == 0 {
-			return notAValue
-		}
-		alternative := componentNamed(t, value.Text)
-		if alternative == nil {
-			return notAValue
-		}
-		chosen := defaultInput(alternative.Type, value.Elements[0], depth+1)
-		if chosen == notAValue {
-			return notAValue
-		}
-		return &Choice{alternative.Name, chosen}
 	}
-	if (t.Kind == KindObjectIdentifier || t.Kind == KindRelativeOID) && value.ObjectIdentifier == "" {
-		// Inside another value: the numbers alone.
-		least := 2
-		if t.Kind == KindRelativeOID {
-			least = 1
+	return nil
+}
+
+// octetsOfBits gives the bytes of 'binary digits'B, the first bit in the high bit of the first byte.
+func octetsOfBits(bits string) []byte {
+	octets := make([]byte, (len(bits)+7)>>3)
+	for i := 0; i < len(bits); i++ {
+		if bits[i] == '1' {
+			octets[i>>3] |= 0x80 >> (i % 8)
 		}
-		if value.Kind != ValueBraces || len(value.Elements) < least {
-			return notAValue
-		}
-		arcs := make([]string, 0, len(value.Elements))
-		for _, e := range value.Elements {
-			if e.Number == nil {
-				return notAValue
-			}
-			arcs = append(arcs, e.Number.String())
-		}
-		return strings.Join(arcs, ".")
 	}
-	simple, _ := defaultValueOf(t, value)
-	if simple == nil {
+	return octets
+}
+
+// fieldsInput gives the value of a SEQUENCE or SET: { name value, name value }.
+func fieldsInput(t *Type, value *Value, depth int) any {
+	if value.Kind != ValueBraces || len(value.Elements)%2 != 0 {
 		return notAValue
 	}
-	return simple
+	fields := map[string]any{}
+	for i := 0; i < len(value.Elements); i += 2 {
+		name := value.Elements[i]
+		var c *Component
+		if name.Kind == ValueIdentifier {
+			c = componentNamed(t, name.Text)
+		}
+		if c == nil {
+			return notAValue
+		}
+		if _, twice := fields[c.Name]; twice {
+			return notAValue
+		}
+		field := defaultInput(c.Type, value.Elements[i+1], depth+1)
+		if field == notAValue {
+			return notAValue
+		}
+		fields[c.Name] = field
+	}
+	return fields
+}
+
+// itemsInput gives the value of a SEQUENCE OF or SET OF: { value, value }.
+func itemsInput(t *Type, value *Value, depth int) any {
+	if value.Kind != ValueBraces || t.ElementType == nil {
+		return notAValue
+	}
+	items := []any{}
+	for _, item := range value.Elements {
+		one := defaultInput(t.ElementType, item, depth+1)
+		if one == notAValue {
+			return notAValue
+		}
+		items = append(items, one)
+	}
+	return items
+}
+
+// choiceInput gives the value of a CHOICE: alternative : value.
+func choiceInput(t *Type, value *Value, depth int) any {
+	if value.Kind != ValueChoice || len(value.Elements) == 0 {
+		return notAValue
+	}
+	alternative := componentNamed(t, value.Text)
+	if alternative == nil {
+		return notAValue
+	}
+	chosen := defaultInput(alternative.Type, value.Elements[0], depth+1)
+	if chosen == notAValue {
+		return notAValue
+	}
+	return &Choice{alternative.Name, chosen}
+}
+
+// isArcsOf reports whether a value of an OBJECT IDENTIFIER or RELATIVE-OID was not read as one.
+func isArcsOf(t *Type, value *Value) bool {
+	return (t.Kind == KindObjectIdentifier || t.Kind == KindRelativeOID) && value.ObjectIdentifier == ""
+}
+
+// arcsInput gives an OBJECT IDENTIFIER or RELATIVE-OID inside another value: the numbers alone.
+func arcsInput(t *Type, value *Value) any {
+	least := 2
+	if t.Kind == KindRelativeOID {
+		least = 1
+	}
+	if value.Kind != ValueBraces || len(value.Elements) < least {
+		return notAValue
+	}
+	arcs := make([]string, 0, len(value.Elements))
+	for _, e := range value.Elements {
+		if e.Number == nil {
+			return notAValue
+		}
+		arcs = append(arcs, e.Number.String())
+	}
+	return strings.Join(arcs, ".")
 }
 
 // realInput: X.680 21.6, a REAL as a number, as PLUS-INFINITY, MINUS-INFINITY or NOT-A-NUMBER, or
@@ -720,28 +822,36 @@ func realInput(value *Value) any {
 		}
 		return notAValue
 	case ValueBraces:
-		if len(value.Elements) != 6 {
-			return notAValue
-		}
-		part := func(index int, name string) *big.Int {
-			if word := value.Elements[index]; word.Kind == ValueIdentifier && word.Text == name {
-				return value.Elements[index+1].Number
-			}
-			return nil
-		}
-		mantissa, base, exponent := part(0, "mantissa"), part(2, "base"), part(4, "exponent")
-		if mantissa == nil || base == nil || exponent == nil || !exponent.IsInt64() ||
-			exponent.Int64() > 100000 || exponent.Int64() < -100000 {
-			return notAValue
-		}
-		switch {
-		case base.Cmp(big.NewInt(10)) == 0:
-			number, _ := strconv.ParseFloat(mantissa.String()+"E"+exponent.String(), 64)
-			return number
-		case base.Cmp(big.NewInt(2)) == 0:
-			number, _ := new(big.Float).SetInt(mantissa).Float64()
-			return number * math.Pow(2, float64(exponent.Int64()))
-		}
+		return realOfParts(value)
+	}
+	return notAValue
+}
+
+// realPart gives the number written after a name in { mantissa m, base b, exponent e }.
+func realPart(value *Value, index int, name string) *big.Int {
+	if word := value.Elements[index]; word.Kind == ValueIdentifier && word.Text == name {
+		return value.Elements[index+1].Number
+	}
+	return nil
+}
+
+// realOfParts gives the REAL written as { mantissa m, base b, exponent e }, with base 2 or 10.
+func realOfParts(value *Value) any {
+	if len(value.Elements) != 6 {
+		return notAValue
+	}
+	mantissa, base, exponent := realPart(value, 0, "mantissa"), realPart(value, 2, "base"), realPart(value, 4, "exponent")
+	if mantissa == nil || base == nil || exponent == nil || !exponent.IsInt64() ||
+		exponent.Int64() > 100000 || exponent.Int64() < -100000 {
+		return notAValue
+	}
+	switch {
+	case base.Cmp(big.NewInt(10)) == 0:
+		number, _ := strconv.ParseFloat(mantissa.String()+"E"+exponent.String(), 64)
+		return number
+	case base.Cmp(big.NewInt(2)) == 0:
+		number, _ := new(big.Float).SetInt(mantissa).Float64()
+		return number * math.Pow(2, float64(exponent.Int64()))
 	}
 	return notAValue
 }
@@ -778,48 +888,7 @@ func defaultValueOf(t *Type, value *Value) (result any, named string) {
 			return value.ObjectIdentifier, ""
 		}
 	case KindBitString:
-		switch value.Kind {
-		case ValueHexString:
-			return BitString{hexStringBytes(value.Text), len(value.Text) % 2 * 4}, ""
-		case ValueBraces:
-			// { read, write }: the bits with those names (X.680 22.13), up to the last one.
-			last := -1
-			var positions []int
-			for _, item := range value.Elements {
-				var bit *NamedNumber
-				if item.Kind == ValueIdentifier {
-					for _, n := range t.NamedNumbers {
-						if n.Name == item.Text {
-							bit = n
-							break
-						}
-					}
-				}
-				if bit == nil || bit.Number == nil || bit.Number.Sign() < 0 || bit.Number.Cmp(big.NewInt(maxDefaultBit)) > 0 {
-					return nil, ""
-				}
-				position := int(bit.Number.Int64())
-				positions = append(positions, position)
-				last = max(last, position)
-			}
-			if len(positions) == 0 {
-				return BitString{Bytes: []byte{}}, ""
-			}
-			octets := make([]byte, last>>3+1)
-			for _, position := range positions {
-				octets[position>>3] |= 0x80 >> (position % 8)
-			}
-			return BitString{octets, 7 - last%8}, ""
-		case ValueBinaryString:
-			bits := value.Text
-			octets := make([]byte, (len(bits)+7)>>3)
-			for i := 0; i < len(bits); i++ {
-				if bits[i] == '1' {
-					octets[i>>3] |= 0x80 >> (i % 8)
-				}
-			}
-			return BitString{octets, (8 - len(bits)%8) % 8}, ""
-		}
+		return defaultBits(t, value), ""
 	case KindOctetString:
 		if value.Kind == ValueHexString {
 			return hexStringBytes(value.Text), ""
@@ -830,6 +899,58 @@ func defaultValueOf(t *Type, value *Value) (result any, named string) {
 		}
 	}
 	return nil, ""
+}
+
+// defaultBits gives the BIT STRING of a DEFAULT written in hex digits, in bits or by the names of
+// its bits; nil if it is written in another way.
+func defaultBits(t *Type, value *Value) any {
+	switch value.Kind {
+	case ValueHexString:
+		return BitString{hexStringBytes(value.Text), len(value.Text) % 2 * 4}
+	case ValueBraces:
+		return namedBitsValue(t, value)
+	case ValueBinaryString:
+		bits := value.Text
+		return BitString{octetsOfBits(bits), (8 - len(bits)%8) % 8}
+	}
+	return nil
+}
+
+// numberNamed gives the named number or named bit of the type that has the name.
+func numberNamed(t *Type, name string) *NamedNumber {
+	for _, n := range t.NamedNumbers {
+		if n.Name == name {
+			return n
+		}
+	}
+	return nil
+}
+
+// namedBitsValue gives { read, write }: the bits with those names (X.680 22.13), up to the last
+// one; nil if a name is not one of a bit of the type.
+func namedBitsValue(t *Type, value *Value) any {
+	last := -1
+	var positions []int
+	for _, item := range value.Elements {
+		var bit *NamedNumber
+		if item.Kind == ValueIdentifier {
+			bit = numberNamed(t, item.Text)
+		}
+		if bit == nil || bit.Number == nil || bit.Number.Sign() < 0 || bit.Number.Cmp(big.NewInt(maxDefaultBit)) > 0 {
+			return nil
+		}
+		position := int(bit.Number.Int64())
+		positions = append(positions, position)
+		last = max(last, position)
+	}
+	if len(positions) == 0 {
+		return BitString{Bytes: []byte{}}
+	}
+	octets := make([]byte, last>>3+1)
+	for _, position := range positions {
+		octets[position>>3] |= 0x80 >> (position % 8)
+	}
+	return BitString{octets, 7 - last%8}
 }
 
 // hexStringBytes gives the bytes of 'hex digits'H: an odd digit at the end is the high half of a byte.

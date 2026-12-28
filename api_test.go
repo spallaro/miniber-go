@@ -393,30 +393,33 @@ func FuzzDecode(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		// Whatever the data, decoding and what follows end with nodes or with an error.
 		for _, options := range []DecodeOptions{0, Lazy, RequireDER, RequireCER | Lazy, NoData} {
-			nodes, err := Decode(data, options)
-			if err != nil {
-				continue
-			}
-			if nodes.ReadAll() != nil {
-				continue
-			}
-			dump(nodes, 1, true, nil)
-			for _, rules := range []EncodingRules{BER, DER, CER} {
-				encoded, err := nodes.Encode(rules)
-				if err != nil || options != 0 {
-					continue
-				}
-				// What is written is read again, and written again it is the same.
-				again, err := Decode(encoded, 0)
-				if err != nil {
-					t.Fatalf("%s of %X is not read again: %v", rules, data, err)
-				}
-				if twice, err := again.Encode(rules); err != nil || !bytes.Equal(twice, encoded) {
-					t.Fatalf("%s of %X is %X, and written again %X (%v)", rules, data, encoded, twice, err)
-				}
-			}
+			fuzzDecodeWith(t, data, options)
 		}
 	})
+}
+
+// fuzzDecodeWith decodes the data with the options, and writes and reads again what was read.
+func fuzzDecodeWith(t *testing.T, data []byte, options DecodeOptions) {
+	t.Helper()
+	nodes, err := Decode(data, options)
+	if err != nil || nodes.ReadAll() != nil {
+		return
+	}
+	dump(nodes, 1, true, nil)
+	for _, rules := range []EncodingRules{BER, DER, CER} {
+		encoded, err := nodes.Encode(rules)
+		if err != nil || options != 0 {
+			continue
+		}
+		// What is written is read again, and written again it is the same.
+		again, err := Decode(encoded, 0)
+		if err != nil {
+			t.Fatalf("%s of %X is not read again: %v", rules, data, err)
+		}
+		if twice, err := again.Encode(rules); err != nil || !bytes.Equal(twice, encoded) {
+			t.Fatalf("%s of %X is %X, and written again %X (%v)", rules, data, encoded, twice, err)
+		}
+	}
 }
 
 // Nodes can be read by several goroutines at once, also those decoded with Lazy, whose inner
@@ -447,21 +450,7 @@ func TestNodesAreReadByManyGoroutines(t *testing.T) {
 			wait.Add(1)
 			go func() {
 				defer wait.Done()
-				count := 0
-				for node := range nodes.Descendants() {
-					_ = node.Nodes().Len()
-					count++
-				}
-				if count != total {
-					t.Errorf("options %d: %d nodes, expected %d", options, count, total)
-				}
-				if err := nodes.ReadAll(); err != nil {
-					t.Error(err)
-				}
-				if encoded, err := nodes.Encode(DER); err != nil || !bytes.Equal(encoded, data) {
-					t.Errorf("options %d: encoded again: %v", options, err)
-				}
-				first[i] = nodes.At(0).Nodes()
+				first[i] = readAllOfThem(t, nodes, data, options, total)
 			}()
 		}
 		wait.Wait()
@@ -471,6 +460,27 @@ func TestNodesAreReadByManyGoroutines(t *testing.T) {
 			}
 		}
 	}
+}
+
+// readAllOfThem reads the nodes as one goroutine of many does, checks them against the data they
+// were decoded from, and gives the inner nodes of the first one.
+func readAllOfThem(t *testing.T, nodes *Nodes, data []byte, options DecodeOptions, total int) *Nodes {
+	t.Helper()
+	count := 0
+	for node := range nodes.Descendants() {
+		_ = node.Nodes().Len()
+		count++
+	}
+	if count != total {
+		t.Errorf("options %d: %d nodes, expected %d", options, count, total)
+	}
+	if err := nodes.ReadAll(); err != nil {
+		t.Error(err)
+	}
+	if encoded, err := nodes.Encode(DER); err != nil || !bytes.Equal(encoded, data) {
+		t.Errorf("options %d: encoded again: %v", options, err)
+	}
+	return nodes.At(0).Nodes()
 }
 
 // Inner nodes that are not valid give their error to every goroutine that asks for them.
@@ -516,4 +526,18 @@ func TestTagNumbersThatAreRefused(t *testing.T) {
 	if node := NewInt(1).Implicit(ContextTag(NoNodeLimit)); node.Err() != nil || node.Tag().Number != NoNodeLimit {
 		t.Errorf("the largest number: %v", node.Err())
 	}
+}
+
+// The first subidentifier of an OBJECT IDENTIFIER holds two arcs also when it doesn't fit 64 bits.
+func TestFirstSubidentifierOfMoreThan64Bits(t *testing.T) {
+	node := NewNode(TagObjectIdentifier, []byte{0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x05})
+	if text, err := node.ReadObjectIdentifier(); err != nil || text != "2.9223372036854775728.5" {
+		t.Errorf("got %q, %v", text, err)
+	}
+}
+
+// A binary REAL that says its exponent has no octets is not valid.
+func TestRealWithAnExponentOfNoOctets(t *testing.T) {
+	_, err := NewNode(UniversalTag(TypeReal), []byte{0x83, 0x00, 0x01}).ReadReal()
+	parseFails(t, err, "REAL exponent of no octets")
 }

@@ -98,19 +98,8 @@ func (d *valueReader) decode(position *Type, node *Node, name, path string) *Ele
 // in the string. Contents that are not a value of the type are an error only when the constraints
 // are checked; otherwise the string is left as it is.
 func (d *valueReader) decodeContained(element *Element, t *Type, path string) {
-	var contents []byte
-	switch value := element.value.(type) {
-	case []byte:
-		contents = value
-	case BitString:
-		if value.UnusedBits != 0 {
-			return
-		}
-		contents = value.Bytes
-	default:
-		return
-	}
-	if element.node == nil {
+	contents, ok := containedBytes(element)
+	if !ok || element.node == nil {
 		return
 	}
 	if d.containedDepth >= maxContainedDepth {
@@ -120,30 +109,55 @@ func (d *valueReader) decodeContained(element *Element, t *Type, path string) {
 		return
 	}
 	d.containedDepth++
-	failure := catchParse(func() {
-		var options DecodeOptions
-		if d.isStrict && d.strict == DER {
-			options = RequireDER
-		} else if d.isStrict && d.strict == CER {
-			options = RequireCER
-		}
-		// The nodes in the contents are one level inside the string, and count with the others.
-		nodes, err := readNodesAt(contents, 0, options, d.maxDepth, d.maxNodes, element.depth+1, &d.nodeCount)
-		if err != nil {
-			if parse, ok := err.(*ParseError); ok {
-				panic(parse)
-			}
-			panic(&ParseError{msg: err.Error(), cause: err})
-		}
-		if nodes.Len() != 1 {
-			panic(decodeError(path, fmt.Sprintf("the contents must be one value of %v, found %d", t, nodes.Len()), element.node))
-		}
-		element.definedValue = d.at(element.depth+1).decode(t, nodes.At(0), element.name, path)
-	})
+	failure := catchParse(func() { d.readContained(element, contents, t, path) })
 	d.containedDepth--
-	if failure == nil {
-		return
+	if failure != nil {
+		d.containedFailed(element, t, path, failure)
 	}
+}
+
+// containedBytes gives the bytes a string holds a value in; false if it is not a string, or is a
+// BIT STRING with unused bits.
+func containedBytes(element *Element) ([]byte, bool) {
+	switch value := element.value.(type) {
+	case []byte:
+		return value, true
+	case BitString:
+		return value.Bytes, value.UnusedBits == 0
+	}
+	return nil, false
+}
+
+// strictOptions gives the options that ask the reader for the encoding rules being required.
+func (d *valueReader) strictOptions() DecodeOptions {
+	if d.isStrict && d.strict == DER {
+		return RequireDER
+	}
+	if d.isStrict && d.strict == CER {
+		return RequireCER
+	}
+	return 0
+}
+
+// readContained decodes the one value of the type that the contents of a string hold.
+func (d *valueReader) readContained(element *Element, contents []byte, t *Type, path string) {
+	// The nodes in the contents are one level inside the string, and count with the others.
+	nodes, err := readNodesAt(contents, 0, d.strictOptions(), d.maxDepth, d.maxNodes, element.depth+1, &d.nodeCount)
+	if err != nil {
+		if parse, ok := err.(*ParseError); ok {
+			panic(parse)
+		}
+		panic(&ParseError{msg: err.Error(), cause: err})
+	}
+	if nodes.Len() != 1 {
+		panic(decodeError(path, fmt.Sprintf("the contents must be one value of %v, found %d", t, nodes.Len()), element.node))
+	}
+	element.definedValue = d.at(element.depth+1).decode(t, nodes.At(0), element.name, path)
+}
+
+// containedFailed: contents that are not a value of the type. An error when the constraints are
+// checked, or the limits of the call are passed; otherwise the string is left as it is.
+func (d *valueReader) containedFailed(element *Element, t *Type, path string, failure *ParseError) {
 	switch {
 	case isLimitError(failure):
 		// Beyond the limits of the call: an error of the data in every mode.
@@ -169,25 +183,41 @@ func (d *valueReader) resolveTables(fields []*Element, path string) {
 		}
 		switch {
 		case field.Kind() == KindOpenType:
-			if open := tableOf(field.typ); open != nil {
-				if t := d.fromTable(open, field, path); t != nil {
-					d.decodeOpen(field, t, path+"."+field.name)
-				}
-			}
+			d.resolveOpen(field, path)
 		case field.containedType != nil:
 			if t := d.fromTable(tableOf(field.containedType), field, path); t != nil {
 				d.decodeContained(field, t, path+"."+field.name)
 			}
 		case isOfKind(field.Kind()):
-			if open := tableOf(field.definition.ElementType); open != nil {
-				if itemType := d.fromTable(open, field, path); itemType != nil {
-					// values SET OF ATTRIBUTE.&Type({Set}{@type})
-					for i, item := range field.items {
-						d.decodeOpen(item, itemType, fmt.Sprintf("%s.%s[%d]", path, field.name, i))
-					}
-				}
-			}
+			d.resolveItems(field, path)
 		}
+	}
+}
+
+// resolveOpen decodes an open type component with the type its object set gives.
+func (d *valueReader) resolveOpen(field *Element, path string) {
+	open := tableOf(field.typ)
+	if open == nil {
+		return
+	}
+	if t := d.fromTable(open, field, path); t != nil {
+		d.decodeOpen(field, t, path+"."+field.name)
+	}
+}
+
+// resolveItems decodes the items of values SET OF ATTRIBUTE.&Type({Set}{@type}) with the type the
+// object set gives.
+func (d *valueReader) resolveItems(field *Element, path string) {
+	open := tableOf(field.definition.ElementType)
+	if open == nil {
+		return
+	}
+	itemType := d.fromTable(open, field, path)
+	if itemType == nil {
+		return
+	}
+	for i, item := range field.items {
+		d.decodeOpen(item, itemType, fmt.Sprintf("%s.%s[%d]", path, field.name, i))
 	}
 }
 
@@ -221,13 +251,7 @@ func (d *valueReader) identify(reference *atReference) identified {
 		last = first
 	}
 	for i := first; i >= last && i >= 0; i-- {
-		var element *Element
-		for _, f := range d.frames[i].fields {
-			if f.name == reference.path[0] {
-				element = f
-				break
-			}
-		}
+		element := fieldNamed(d.frames[i].fields, reference.path[0])
 		for k := 1; k < len(reference.path) && element != nil; k++ {
 			element = element.Field(reference.path[k])
 		}
@@ -236,6 +260,16 @@ func (d *valueReader) identify(reference *atReference) identified {
 		}
 	}
 	return identified{}
+}
+
+// fieldNamed gives the first of the elements that has the name; nil if none has it.
+func fieldNamed(fields []*Element, name string) *Element {
+	for _, f := range fields {
+		if f.name == name {
+			return f
+		}
+	}
+	return nil
 }
 
 // decodeOpen decodes an open type, with the type found for it. A value that is not of the type is
@@ -254,14 +288,58 @@ func (d *valueReader) decodeOpen(element *Element, t *Type, path string) {
 	}
 }
 
+// tagWalk is where the decoder is on the way from a position to the definition of its type,
+// through the tags written at the position and at the references behind it.
+type tagWalk struct {
+	n       *Node // the node the next type is read from
+	level   int   // of n: one more at every explicit tag
+	matched bool  // the outermost tag of the next level was replaced by an implicit tag
+}
+
+// throughTag checks the tag of a type against the node, and goes inside an explicit tag.
+func (w *tagWalk) throughTag(t *Type, path string) {
+	tag := *t.Tag
+	if !w.matched && w.n.Tag() != tag {
+		panic(decodeError(path, fmt.Sprintf("expected %v, found %v", tag, w.n.Tag()), w.n))
+	}
+	if t.TagMode != ExplicitMode {
+		w.matched = true
+		return
+	}
+	inner, err := w.n.ReadNodes()
+	if err != nil {
+		panic(err)
+	}
+	if !w.n.IsConstructed() || inner.Len() != 1 {
+		panic(decodeError(path, fmt.Sprintf("the explicit tag %v must hold exactly one value", tag), w.n))
+	}
+	w.n = inner.At(0)
+	w.level++
+	w.matched = false
+}
+
+// withRange adds a type whose value range is checked in strict decoding.
+func (d *valueReader) withRange(ranges []*Type, t *Type) []*Type {
+	if t.hasValueRange && d.isStrict {
+		return append(ranges, t)
+	}
+	return ranges
+}
+
+// withConstraint adds a type whose constraint is checked with CheckConstraints.
+func (d *valueReader) withConstraint(constrained []*Type, t *Type) []*Type {
+	if d.checkConstraints && t.Constraint != "" {
+		return append(constrained, t)
+	}
+	return constrained
+}
+
 func (d *valueReader) decodeValue(position *Type, node *Node, name, path string) *Element {
 	// Tags of the position and of the references behind it, outermost first.
-	t := position
-	n := node
-	level := d.depth        // of n: one more at every explicit tag
-	matched := false        // the outermost tag of the next level was replaced by an implicit tag
+	walk := tagWalk{n: node, level: d.depth}
 	var ranges []*Type      // value ranges written at the position or at a reference behind it
 	var constrained []*Type // the same, for CheckConstraints
+	t := position
 	for guard := 0; ; guard++ {
 		if guard > 1000 {
 			panic(decodeError(path, "references loop", node))
@@ -269,52 +347,39 @@ func (d *valueReader) decodeValue(position *Type, node *Node, name, path string)
 		if t == nil {
 			// Import from a module that was not given.
 			unresolved := newElement(name, position, nil, node)
-			unresolved.value = n
+			unresolved.value = walk.n
 			return unresolved
 		}
-		if t.hasValueRange && d.isStrict {
-			ranges = append(ranges, t)
-		}
-		if d.checkConstraints && t.Constraint != "" {
-			constrained = append(constrained, t)
-		}
+		ranges = d.withRange(ranges, t)
+		constrained = d.withConstraint(constrained, t)
 		if t.Tag != nil {
-			tag := *t.Tag
-			if !matched && n.Tag() != tag {
-				panic(decodeError(path, fmt.Sprintf("expected %v, found %v", tag, n.Tag()), n))
-			}
-			if t.TagMode == ExplicitMode {
-				inner, err := n.ReadNodes()
-				if err != nil {
-					panic(err)
-				}
-				if !n.IsConstructed() || inner.Len() != 1 {
-					panic(decodeError(path, fmt.Sprintf("the explicit tag %v must hold exactly one value", tag), n))
-				}
-				n = inner.At(0)
-				level++
-				matched = false
-			} else {
-				matched = true
-			}
+			walk.throughTag(t, path)
 		}
 		if t.Kind != KindReference {
 			break
 		}
 		t = t.Target
 	}
-	definition := t
+	definition, n := t, walk.n
 	element := newElement(name, position, definition, node)
-	element.depth = level
-	if definition.Kind == KindChoice {
+	element.depth = walk.level
+	switch definition.Kind {
+	case KindChoice:
 		d.decodeChoice(element, definition, n, path)
-		d.checkAgainstConstraints(constrained, element, path, n)
-		return element
-	}
-	if definition.Kind == KindAny || definition.Kind == KindOpenType {
+	case KindAny, KindOpenType:
 		element.value = n
 		return element
+	default:
+		d.decodeUniversal(element, n, walk.matched, ranges, path)
 	}
+	d.checkAgainstConstraints(constrained, element, path, n)
+	return element
+}
+
+// decodeUniversal decodes a value of a type that is not a CHOICE or an open type, from the node
+// that holds it: its tag and its form are checked first.
+func (d *valueReader) decodeUniversal(element *Element, n *Node, matched bool, ranges []*Type, path string) {
+	position, definition := element.typ, element.definition
 	universal := definition.UniversalType
 	known := universal != NoUniversalType
 	if !matched && known && n.Tag() != UniversalTag(universal) {
@@ -344,8 +409,6 @@ func (d *valueReader) decodeValue(position *Type, node *Node, name, path string)
 		d.checkValueRanges(ranges, definition, element, path, n)
 		d.checkNamedBits(position, definition, element, path, n)
 	}
-	d.checkAgainstConstraints(constrained, element, path, n)
-	return element
 }
 
 // checkValueRanges: strict decoding, an INTEGER must be within its value range constraints (X.680
@@ -427,17 +490,8 @@ func (d *valueReader) decodeSequence(element *Element, t *Type, n *Node, path st
 	components := t.Components
 	for k, c := range components {
 		// Elements of later versions (extensible types) before a known component are passed over.
-		for t.IsExtensible && i < len(children) && !canStart(d.schema, c.Type, children[i]) {
-			later := false
-			for _, other := range components[k:] {
-				if canStart(d.schema, other.Type, children[i]) {
-					later = true
-					break
-				}
-			}
-			if later {
-				break
-			}
+		for t.IsExtensible && i < len(children) && !canStart(d.schema, c.Type, children[i]) &&
+			!d.startsOneOf(components[k:], children[i]) {
 			unknown = append(unknown, children[i])
 			i++
 		}
@@ -457,16 +511,33 @@ func (d *valueReader) decodeSequence(element *Element, t *Type, n *Node, path st
 			panic(decodeError(path, fmt.Sprintf("component %s (%v) is missing", c.Name, c.Type), n))
 		}
 	}
-	for ; i < len(children); i++ {
-		if !t.IsExtensible {
-			panic(decodeError(path, fmt.Sprintf("unexpected %v after the last component", children[i].Tag()), children[i]))
-		}
-		unknown = append(unknown, children[i])
-	}
+	unknown = afterLast(t, children[i:], unknown, path)
 	element.fields = frame.fields
 	element.unknownExtensions = unknown
 	d.resolveDefinedBy(frame.fields, path)
 	d.resolveTables(frame.fields, path)
+}
+
+// afterLast adds the elements after the last component to those of later versions: an error, if
+// the type is not extensible.
+func afterLast(t *Type, rest, unknown []*Node, path string) []*Node {
+	for _, child := range rest {
+		if !t.IsExtensible {
+			panic(decodeError(path, fmt.Sprintf("unexpected %v after the last component", child.Tag()), child))
+		}
+		unknown = append(unknown, child)
+	}
+	return unknown
+}
+
+// startsOneOf reports whether a value of one of the components can start with the node.
+func (d *valueReader) startsOneOf(components []*Component, node *Node) bool {
+	for _, other := range components {
+		if canStart(d.schema, other.Type, node) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *valueReader) decodeSet(element *Element, t *Type, n *Node, path string) {
@@ -478,13 +549,7 @@ func (d *valueReader) decodeSet(element *Element, t *Type, n *Node, path string)
 	found := map[*Component]*Element{}
 	unknown := []*Node{}
 	for _, child := range children {
-		var c *Component
-		for _, x := range t.Components {
-			if found[x] == nil && canStart(d.schema, x.Type, child) {
-				c = x
-				break
-			}
-		}
+		c := d.componentStarting(t, found, child)
 		if c == nil {
 			if !t.IsExtensible {
 				panic(decodeError(path, fmt.Sprintf("%v is not a component of %v", child.Tag(), t), child))
@@ -497,15 +562,41 @@ func (d *valueReader) decodeSet(element *Element, t *Type, n *Node, path string)
 		found[c] = field
 		frame.fields = append(frame.fields, field)
 	}
-	// X.690 10.3: DER and CER put SET components in tag order.
-	if d.isStrict {
-		for i := 1; i < len(children); i++ {
-			if compareTags(children[i-1].Tag(), children[i].Tag()) > 0 {
-				panic(decodeError(path, fmt.Sprintf("Not valid %s: SET components must be in tag order (10.3)", rulesName(d.strict)),
-					children[i]))
-			}
+	d.checkTagOrder(children, path)
+	fields := d.setFields(t, found, n, path)
+	frame.fields = fields // with the DEFAULT values, in the order of the definition
+	element.fields = fields
+	element.unknownExtensions = unknown
+	d.resolveDefinedBy(fields, path)
+	d.resolveTables(fields, path)
+}
+
+// componentStarting gives the first component of a SET not found yet that the node can start.
+func (d *valueReader) componentStarting(t *Type, found map[*Component]*Element, child *Node) *Component {
+	for _, x := range t.Components {
+		if found[x] == nil && canStart(d.schema, x.Type, child) {
+			return x
 		}
 	}
+	return nil
+}
+
+// checkTagOrder: X.690 10.3, DER and CER put SET components in tag order.
+func (d *valueReader) checkTagOrder(children []*Node, path string) {
+	if !d.isStrict {
+		return
+	}
+	for i := 1; i < len(children); i++ {
+		if compareTags(children[i-1].Tag(), children[i].Tag()) > 0 {
+			panic(decodeError(path, fmt.Sprintf("Not valid %s: SET components must be in tag order (10.3)", rulesName(d.strict)),
+				children[i]))
+		}
+	}
+}
+
+// setFields gives the components of a SET in the order of the definition, with the DEFAULT values
+// of those that are absent.
+func (d *valueReader) setFields(t *Type, found map[*Component]*Element, n *Node, path string) []*Element {
 	fields := []*Element{}
 	for _, c := range t.Components {
 		switch field := found[c]; {
@@ -517,11 +608,7 @@ func (d *valueReader) decodeSet(element *Element, t *Type, n *Node, path string)
 			panic(decodeError(path, fmt.Sprintf("component %s (%v) is missing", c.Name, c.Type), n))
 		}
 	}
-	frame.fields = fields // with the DEFAULT values, in the order of the definition
-	element.fields = fields
-	element.unknownExtensions = unknown
-	d.resolveDefinedBy(fields, path)
-	d.resolveTables(fields, path)
+	return fields
 }
 
 func itemNameOf(t *Type) string {
@@ -588,22 +675,27 @@ func (d *valueReader) resolveDefinedBy(fields []*Element, path string) {
 			field.definition.DefinedBy == "" || !isNode {
 			continue
 		}
-		var key string
-		for _, f := range fields {
-			if f.name == field.definition.DefinedBy {
-				switch identifying := f.value.(type) {
-				case string:
-					key = identifying
-				case *big.Int:
-					key = identifying.String()
-				}
-				break
-			}
-		}
+		key := definedByKey(fields, field.definition.DefinedBy)
 		if t := d.definedBy[key]; key != "" && t != nil {
 			field.definedValue = d.at(field.depth).decode(t, value, field.name, path+"."+field.name)
 		}
 	}
+}
+
+// definedByKey gives the value of the identifying component, as the key of its type: an OBJECT
+// IDENTIFIER or an INTEGER in digits.
+func definedByKey(fields []*Element, name string) string {
+	identifying := fieldNamed(fields, name)
+	if identifying == nil {
+		return ""
+	}
+	switch value := identifying.value.(type) {
+	case string:
+		return value
+	case *big.Int:
+		return value.String()
+	}
+	return ""
 }
 
 func readPrimitive(element *Element, t *Type, n *Node) (err error) {
@@ -633,20 +725,26 @@ func readPrimitive(element *Element, t *Type, n *Node) (err error) {
 	case KindCharacterString:
 		element.value, err = keep(n.ReadStringAs(t.UniversalType))
 	case KindTime:
-		switch t.UniversalType {
-		case TypeUTCTime:
-			if element.timeText, err = n.ReadStringAs(TypeUTCTime); err == nil {
-				element.value, err = keep(n.ReadUTCTime())
-			}
-		case TypeGeneralizedTime:
-			if element.timeText, err = n.ReadStringAs(TypeGeneralizedTime); err == nil {
-				element.value, err = keep(n.ReadGeneralizedTime())
-			}
-		default:
-			element.value, err = keep(n.ReadStringAs(TypeVisibleString)) // DATE, TIME-OF-DAY...: as text
-		}
+		err = readTime(element, t, n)
 	default:
 		element.value = n // REAL, EXTERNAL, EMBEDDED PDV, CHARACTER STRING: as a node
+	}
+	return err
+}
+
+// readTime reads a UTCTime or GeneralizedTime as a time, with its text; the other time types as text.
+func readTime(element *Element, t *Type, n *Node) (err error) {
+	switch t.UniversalType {
+	case TypeUTCTime:
+		if element.timeText, err = n.ReadStringAs(TypeUTCTime); err == nil {
+			element.value, err = keep(n.ReadUTCTime())
+		}
+	case TypeGeneralizedTime:
+		if element.timeText, err = n.ReadStringAs(TypeGeneralizedTime); err == nil {
+			element.value, err = keep(n.ReadGeneralizedTime())
+		}
+	default:
+		element.value, err = keep(n.ReadStringAs(TypeVisibleString)) // DATE, TIME-OF-DAY...: as text
 	}
 	return err
 }
@@ -674,14 +772,7 @@ func checkEnumerated(t *Type, element *Element, path string, n *Node) {
 func defaultElement(c *Component, schema *Schema, reading []*Component) *Element {
 	definition := c.Type.Resolve()
 	if isStructuredDefault(definition) {
-		for _, outer := range reading {
-			if outer == c {
-				panic(&SchemaError{
-					fmt.Sprintf("The DEFAULT of %s holds the component itself: the value has no end.", nameOrUnnamed(c)),
-					moduleNameOf(c), c.Line, c.Column,
-				})
-			}
-		}
+		checkDefaultEnds(c, reading)
 		if node := defaultNodeOf(schema, c); node != nil {
 			// The value is read from its node, as one in the data is: so it has all of an element.
 			var read *Element
@@ -703,6 +794,18 @@ func defaultElement(c *Component, schema *Schema, reading []*Component) *Element
 		element.namedBits = namedBitsOf(definition, bits)
 	}
 	return element
+}
+
+// checkDefaultEnds stops with an error if the DEFAULT of the component is being read already.
+func checkDefaultEnds(c *Component, reading []*Component) {
+	for _, outer := range reading {
+		if outer == c {
+			panic(&SchemaError{
+				fmt.Sprintf("The DEFAULT of %s holds the component itself: the value has no end.", nameOrUnnamed(c)),
+				moduleNameOf(c), c.Line, c.Column,
+			})
+		}
+	}
 }
 
 func nameOrUnnamed(c *Component) string {

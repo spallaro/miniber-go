@@ -88,62 +88,89 @@ func guideRunnable(block string, declared map[string]bool, order *[]string, valu
 			continue
 		}
 		if top && !strings.HasPrefix(line, "//") {
-			if values {
-				line = "_ = " + line
-			} else if m := guideAssign.FindStringSubmatch(line); m != nil {
-				fresh := false
-				for _, name := range strings.Split(m[1], ", ") {
-					if name != "_" && !declared[name] {
-						declared[name], fresh = true, true
-						*order = append(*order, name)
-					}
-				}
-				if !fresh {
-					line = strings.Replace(line, " := ", " = ", 1)
-				}
-			} else if m := guideVar.FindStringSubmatch(line); m != nil && !declared[m[1]] {
-				declared[m[1]] = true
-				*order = append(*order, m[1])
-			}
+			line = guideStatement(line, declared, order, values)
 			pending = !errors && guideSetsErr.MatchString(line)
 		}
 		out = append(out, line)
 		// The end of the statement: brackets closed, outside a raw string.
-		text := line
-		if i := strings.Index(text, " // "); i >= 0 && !raw && strings.Count(text[:i], "`")%2 == 0 && strings.Count(text[:i], `"`)%2 == 0 {
-			text = text[:i]
-		}
-		inString := false
-		for i := 0; i < len(text); i++ {
-			switch c := text[i]; {
-			case raw:
-				raw = c != '`'
-			case inString:
-				if c == '\\' {
-					i++
-				} else if c == '"' {
-					inString = false
-				}
-			case c == '`':
-				raw = true
-			case c == '"':
-				inString = true
-			case c == '\'':
-				if j := strings.IndexByte(text[i+1:], '\''); j >= 0 {
-					i += j + 1
-				}
-			case c == '(' || c == '[' || c == '{':
-				depth++
-			case c == ')' || c == ']' || c == '}':
-				depth--
-			}
-		}
+		depth, raw = guideBrackets(guideCode(line, raw), depth, raw)
 		if depth == 0 && !raw && pending {
 			out = append(out, "must(t, err)")
 			pending = false
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// guideStatement makes the first line of a statement one of the function of its page: a list of
+// values is assigned to nothing, a name declared again is assigned, and new names are noted.
+func guideStatement(line string, declared map[string]bool, order *[]string, values bool) string {
+	if values {
+		return "_ = " + line
+	}
+	if m := guideAssign.FindStringSubmatch(line); m != nil {
+		if !guideDeclare(strings.Split(m[1], ", "), declared, order) {
+			line = strings.Replace(line, " := ", " = ", 1)
+		}
+		return line
+	}
+	if m := guideVar.FindStringSubmatch(line); m != nil && !declared[m[1]] {
+		declared[m[1]] = true
+		*order = append(*order, m[1])
+	}
+	return line
+}
+
+// guideDeclare notes the names that were not declared yet, and reports whether there was one.
+func guideDeclare(names []string, declared map[string]bool, order *[]string) bool {
+	fresh := false
+	for _, name := range names {
+		if name != "_" && !declared[name] {
+			declared[name], fresh = true, true
+			*order = append(*order, name)
+		}
+	}
+	return fresh
+}
+
+// guideCode gives a line without the comment at its end, if it has one.
+func guideCode(line string, raw bool) string {
+	i := strings.Index(line, " // ")
+	if i >= 0 && !raw && strings.Count(line[:i], "`")%2 == 0 && strings.Count(line[:i], `"`)%2 == 0 {
+		return line[:i]
+	}
+	return line
+}
+
+// guideBrackets goes through the text of a line, and gives the depth of the brackets left open
+// and whether a raw string is, starting from those of the lines before.
+func guideBrackets(text string, depth int, raw bool) (int, bool) {
+	inString := false
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case raw:
+			raw = c != '`'
+		case inString:
+			if c == '\\' {
+				i++
+			} else if c == '"' {
+				inString = false
+			}
+		case c == '`':
+			raw = true
+		case c == '"':
+			inString = true
+		case c == '\'':
+			if j := strings.IndexByte(text[i+1:], '\''); j >= 0 {
+				i += j + 1
+			}
+		case c == '(' || c == '[' || c == '{':
+			depth++
+		case c == ')' || c == ']' || c == '}':
+			depth--
+		}
+	}
+	return depth, raw
 }
 
 const guidePrelude = `package guide
@@ -321,37 +348,58 @@ func TestGuideExamples(t *testing.T) {
 	source.WriteString(guidePrelude)
 	source.WriteString("\nconst shopText = `" + guideBlocks(guidePage(t, "ASN.1-modules"), "asn1")[0] + "`\n")
 	for i, name := range names {
-		page := guidePages[name]
-		blocks := guideBlocks(guidePage(t, name), "go")
-		if len(blocks) != page.count {
-			t.Fatalf("%s has %d Go examples, not %d", name, len(blocks), page.count)
-		}
-		declared, order := map[string]bool{"err": true}, []string{}
-		var body, declarations []string
-		for j, block := range blocks {
-			if page.shown[j] {
-				continue
-			}
-			if page.declarations[j] {
-				declarations = append(declarations, block)
-				continue
-			}
-			body = append(body, fmt.Sprintf("// %s, example %d", name, j))
-			if before := page.before[j]; before != "" {
-				body = append(body, guideRunnable(before, declared, &order, false, true))
-			}
-			body = append(body, guideRunnable(block, declared, &order, page.values[j], page.errors[j]))
-			if after := page.after[j]; after != "" {
-				body = append(body, guideRunnable(after, declared, &order, false, true))
-			}
-		}
-		for _, name := range order {
-			body = append(body, "_ = "+name)
-		}
-		fmt.Fprintf(&source, "\n%s\n\n// %s\nfunc TestPage%d(t *testing.T) {\nvar err error\n_ = err\n%s\n}\n",
-			strings.Join(declarations, "\n"), name, i, strings.Join(body, "\n"))
+		source.WriteString(guidePageSource(t, name, i))
 	}
+	work := guideWorkFolder(t, library, source.String())
+	for _, args := range [][]string{{"vet", "./..."}, {"test", "-count=1", "./..."}} {
+		run := exec.Command(goCommand, args...)
+		run.Dir = work
+		run.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOWORK=off", "GOPROXY=off",
+			"MINIBER_TESTDATA="+filepath.ToSlash(filepath.Join(library, "testdata")))
+		if output, err := run.CombinedOutput(); err != nil {
+			t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, output)
+		}
+	}
+}
 
+// guidePageSource gives the declarations of a page and the test function that runs its examples.
+func guidePageSource(t *testing.T, name string, index int) string {
+	t.Helper()
+	page := guidePages[name]
+	blocks := guideBlocks(guidePage(t, name), "go")
+	if len(blocks) != page.count {
+		t.Fatalf("%s has %d Go examples, not %d", name, len(blocks), page.count)
+	}
+	declared, order := map[string]bool{"err": true}, []string{}
+	var body, declarations []string
+	for j, block := range blocks {
+		if page.shown[j] {
+			continue
+		}
+		if page.declarations[j] {
+			declarations = append(declarations, block)
+			continue
+		}
+		body = append(body, fmt.Sprintf("// %s, example %d", name, j))
+		if before := page.before[j]; before != "" {
+			body = append(body, guideRunnable(before, declared, &order, false, true))
+		}
+		body = append(body, guideRunnable(block, declared, &order, page.values[j], page.errors[j]))
+		if after := page.after[j]; after != "" {
+			body = append(body, guideRunnable(after, declared, &order, false, true))
+		}
+	}
+	for _, name := range order {
+		body = append(body, "_ = "+name)
+	}
+	return fmt.Sprintf("\n%s\n\n// %s\nfunc TestPage%d(t *testing.T) {\nvar err error\n_ = err\n%s\n}\n",
+		strings.Join(declarations, "\n"), name, index, strings.Join(body, "\n"))
+}
+
+// guideWorkFolder writes the module that runs the examples (the test file of the given source,
+// and the package of the generated types), and gives its folder.
+func guideWorkFolder(t *testing.T, library, source string) string {
+	t.Helper()
 	work := t.TempDir()
 	if keep := os.Getenv("MINIBER_GUIDE_KEEP"); keep != "" {
 		work = keep
@@ -370,16 +418,8 @@ func TestGuideExamples(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(work, "go.mod"), []byte(module), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(work, "guide_test.go"), []byte(source.String()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(work, "guide_test.go"), []byte(source), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"vet", "./..."}, {"test", "-count=1", "./..."}} {
-		run := exec.Command(goCommand, args...)
-		run.Dir = work
-		run.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOWORK=off", "GOPROXY=off",
-			"MINIBER_TESTDATA="+filepath.ToSlash(filepath.Join(library, "testdata")))
-		if output, err := run.CombinedOutput(); err != nil {
-			t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, output)
-		}
-	}
+	return work
 }

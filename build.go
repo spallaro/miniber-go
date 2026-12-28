@@ -392,13 +392,8 @@ func oidContents(value string, relative bool) ([]byte, error) {
 	invalid := func() error { return valueErrorf("Invalid %s %q.", typeName, shortText(value)) }
 	var arcs []*big.Int
 	for _, part := range strings.Split(value, ".") {
-		if part == "" || (len(part) > 1 && part[0] == '0') {
+		if !isArcText(part) {
 			return nil, invalid()
-		}
-		for i := 0; i < len(part); i++ {
-			if part[i] < '0' || part[i] > '9' {
-				return nil, invalid()
-			}
 		}
 		// An arc of more digits than 64 octets can hold (2^448 - 1 has 135) is too large, whatever
 		// it is: refused before it is read, which takes a time that is not linear.
@@ -411,7 +406,7 @@ func oidContents(value string, relative bool) ([]byte, error) {
 	subidentifiers := arcs
 	if !relative {
 		// X.660: first arc 0, 1 or 2; under 0 and 1, the second arc is at most 39.
-		if len(arcs) < 2 || arcs[0].Cmp(big.NewInt(2)) > 0 || (arcs[0].Cmp(big.NewInt(2)) < 0 && arcs[1].Cmp(big.NewInt(39)) > 0) {
+		if !areFirstArcs(arcs) {
 			return nil, invalid()
 		}
 		first := new(big.Int).Mul(arcs[0], big.NewInt(40))
@@ -423,18 +418,48 @@ func oidContents(value string, relative bool) ([]byte, error) {
 		if groups > MaxOIDSubidentifierOctets {
 			return nil, valueErrorf("%s arc too large (maximum %d octets).", typeName, MaxOIDSubidentifierOctets)
 		}
-		for i := groups - 1; i >= 0; i-- {
-			var group byte
-			for bit := 6; bit >= 0; bit-- {
-				group = group<<1 | byte(sub.Bit(i*7+bit))
-			}
-			if i > 0 {
-				group |= 0x80
-			}
-			contents = append(contents, group)
-		}
+		contents = appendSubidentifier(contents, sub, groups)
 	}
 	return contents, nil
+}
+
+// isArcText reports whether the text is an arc as it is written: digits, with no zero before
+// them.
+func isArcText(part string) bool {
+	if part == "" || (len(part) > 1 && part[0] == '0') {
+		return false
+	}
+	for i := 0; i < len(part); i++ {
+		if part[i] < '0' || part[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// areFirstArcs reports whether the arcs start as an OBJECT IDENTIFIER does (X.660): first arc 0,
+// 1 or 2; under 0 and 1, the second arc is at most 39.
+func areFirstArcs(arcs []*big.Int) bool {
+	if len(arcs) < 2 || arcs[0].Cmp(big.NewInt(2)) > 0 {
+		return false
+	}
+	return arcs[0].Cmp(big.NewInt(2)) >= 0 || arcs[1].Cmp(big.NewInt(39)) <= 0
+}
+
+// appendSubidentifier appends a subidentifier in groups of seven bits, the last one without the
+// high bit.
+func appendSubidentifier(contents []byte, sub *big.Int, groups int) []byte {
+	for i := groups - 1; i >= 0; i-- {
+		var group byte
+		for bit := 6; bit >= 0; bit-- {
+			group = group<<1 | byte(sub.Bit(i*7+bit))
+		}
+		if i > 0 {
+			group |= 0x80
+		}
+		contents = append(contents, group)
+	}
+	return contents
 }
 
 func stringContents(stringType UniversalType, value string) ([]byte, error) {
@@ -448,15 +473,7 @@ func stringContents(stringType UniversalType, value string) ([]byte, error) {
 	case TypeUTF8String:
 		return []byte(value), nil
 	case TypeBMPString:
-		// BMPString is UCS-2: no characters outside the Basic Multilingual Plane.
-		contents := make([]byte, 0, len(value)*2)
-		for _, character := range value {
-			if character > 0xffff {
-				return nil, valueErrorf("BMPString can't hold characters outside the Basic Multilingual Plane.")
-			}
-			contents = append(contents, byte(character>>8), byte(character))
-		}
-		return contents, nil
+		return bmpContents(value)
 	case TypeUniversalString:
 		contents := make([]byte, 0, len(value)*4)
 		for _, character := range value {
@@ -474,6 +491,19 @@ func stringContents(stringType UniversalType, value string) ([]byte, error) {
 	}
 	// T61String, VideotexString, GraphicString, GeneralString, ObjectDescriptor.
 	return oneOctet(stringType, value, func(ch rune) bool { return ch <= 0xff })
+}
+
+// bmpContents gives the contents of a BMPString, which is UCS-2: no characters outside the Basic
+// Multilingual Plane.
+func bmpContents(value string) ([]byte, error) {
+	contents := make([]byte, 0, len(value)*2)
+	for _, character := range value {
+		if character > 0xffff {
+			return nil, valueErrorf("BMPString can't hold characters outside the Basic Multilingual Plane.")
+		}
+		contents = append(contents, byte(character>>8), byte(character))
+	}
+	return contents, nil
 }
 
 // isPrintable reports whether a character is one of PrintableString.
