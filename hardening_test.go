@@ -37,8 +37,8 @@ func TestTypesAndValuesWithoutEnd(t *testing.T) {
 func TestClassWithAClassInside(t *testing.T) {
 	_, err := ParseSchema("M DEFINITIONS ::= BEGIN N ::= CLASS { &a CLASS ::= INTEGER END")
 	var failure *SchemaError
-	if !errors.As(err, &failure) || !strings.Contains(failure.Message, "has no END") {
-		t.Errorf("without END: %v", err)
+	if !errors.As(err, &failure) || !strings.Contains(failure.Message, `"{" is not closed`) {
+		t.Errorf("not closed: %v", err)
 	}
 	schema, err := ParseSchema(hostileModule("N ::= CLASS { &a CLASS { &b INTEGER } } T ::= BOOLEAN"))
 	if err != nil || mustType(t, schema, "T") == nil || len(schema.Diagnostics()) != 1 {
@@ -770,16 +770,16 @@ var parserCases = []struct {
 		"Module N is not given: types imported from it can't be resolved."},
 	{"parameters not understood", "T{X Y} ::= INTEGER U ::= BOOLEAN",
 		"",
-		"Parameterized assignment T is not supported: skipped. | Information object (set) INTEGER is not supported: skipped."},
+		"Parameterized assignment T is not supported: skipped."},
 	{"parameters not closed", "T{X",
-		"Module M has no END. (module M, line 1, column 32)",
+		"\"{\" is not closed. (module M, line 1, column 26)",
 		""},
 	{"parameter given twice", "P{X, X} ::= X U ::= BOOLEAN",
 		"",
-		"Parameterized assignment P is not supported: skipped. | Information object (set) X is not supported: skipped."},
+		"Parameterized assignment P is not supported: skipped."},
 	{"parameter without a governor", "P{:x} ::= INTEGER U ::= BOOLEAN",
 		"",
-		"Parameterized assignment P is not supported: skipped. | Information object (set) INTEGER is not supported: skipped."},
+		"Parameterized assignment P is not supported: skipped."},
 	{"parameter with a governor of more words", "P{INTEGER (0..5):max} ::= INTEGER (0..max) U ::= P{3}",
 		"",
 		""},
@@ -850,7 +850,7 @@ var parserCases = []struct {
 		"",
 		"Information object class C is not supported (An empty WITH SYNTAX or optional group. (module M, line 1, column 67)): skipped."},
 	{"syntax not closed", "C ::= CLASS { &id INTEGER } WITH SYNTAX { ID &id",
-		"Module M has no END. (module M, line 1, column 77)",
+		"\"{\" is not closed. (module M, line 1, column 65)",
 		""},
 	{"field twice", "C ::= CLASS { &id INTEGER, &id INTEGER } T ::= INTEGER",
 		"",

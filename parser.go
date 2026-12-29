@@ -924,7 +924,7 @@ func (p *parser) parseObjectDefinition(name string, class *ObjectClass) *Object 
 			p.parseFieldSettings(result, class)
 		}
 	} else {
-		p.parseDefinedSyntax(class.Syntax, result)
+		p.parseDefinedSyntax(class.Syntax, result, "")
 	}
 	p.expect("}")
 	for _, f := range class.Fields {
@@ -951,8 +951,10 @@ func (p *parser) parseFieldSettings(result *Object, class *ObjectClass) {
 	}
 }
 
-func (p *parser) parseDefinedSyntax(items []*SyntaxItem, result *Object) {
-	for _, item := range items {
+// parseDefinedSyntax reads an object as the items of the WITH SYNTAX say. after is the word that
+// comes after the items, "" if there is none or it is not a word.
+func (p *parser) parseDefinedSyntax(items []*SyntaxItem, result *Object, after string) {
+	for i, item := range items {
 		if item.Literal != "" {
 			t := p.peek(0)
 			if !isLiteral(t, item.Literal) {
@@ -961,22 +963,29 @@ func (p *parser) parseDefinedSyntax(items []*SyntaxItem, result *Object) {
 			p.pos++
 		} else if item.Field != "" {
 			p.addSetting(result, result.Class.Field(item.Field))
-		} else if p.groupStarts(item.Group) {
-			p.parseDefinedSyntax(item.Group, result)
+		} else {
+			next := after
+			if i+1 < len(items) {
+				next = items[i+1].Literal
+			}
+			if p.groupStarts(item.Group, next) {
+				p.parseDefinedSyntax(item.Group, result, next)
+			}
 		}
 	}
 }
 
-// groupStarts is true if what comes next is the beginning of the optional group.
-func (p *parser) groupStarts(group []*SyntaxItem) bool {
+// groupStarts is true if what comes next is the beginning of the optional group. A group that
+// begins with a field is not there when what comes next is the word that comes after it.
+func (p *parser) groupStarts(group []*SyntaxItem, after string) bool {
 	for _, item := range group {
 		if item.Group == nil {
 			if item.Literal != "" {
 				return isLiteral(p.peek(0), item.Literal)
 			}
-			return !p.peek(0).is("}")
+			return !p.peek(0).is("}") && (after == "" || !isLiteral(p.peek(0), after))
 		}
-		if p.groupStarts(item.Group) {
+		if p.groupStarts(item.Group, after) {
 			return true
 		}
 	}
@@ -1467,31 +1476,83 @@ func (p *parser) skipMacro(name *token) {
 // token of the line holding the next "::=" at nesting level 0, or the END of the module.
 func (p *parser) skipToNextAssignment(start int) {
 	tokens := p.tokens
-	depth := 0
+	var brackets openBrackets
 	ownAssignment := -1
 	for i := start; i < len(tokens); i++ {
 		t := tokens[i]
 		if t.kind == tokenEndOfText {
+			p.failIfOpen(&brackets)
 			p.pos = i
 			return
 		}
-		switch {
-		case t.is("{") || t.is("(") || t.is("["):
-			depth++
-		case t.is("}") || t.is(")") || t.is("]"):
-			depth = max(0, depth-1)
-		case depth == 0 && t.is("END") && ownAssignment >= 0:
+		if brackets.take(t) || len(brackets.open) > 0 {
+			continue
+		}
+		if t.is("END") && ownAssignment >= 0 {
 			p.pos = i
 			return
-		case depth == 0 && t.is("::="):
-			if ownAssignment < 0 {
-				ownAssignment = i
-				continue
-			}
+		}
+		if !t.is("::=") {
+			continue
+		}
+		if ownAssignment >= 0 {
 			p.pos = p.leftSideStart(i, ownAssignment)
 			return
 		}
+		ownAssignment = i
 	}
+}
+
+// failIfOpen stops with the error of a bracket that is not closed at the end of the text, if
+// there is one: the module would seem to have no END, and what is wrong is the bracket.
+func (p *parser) failIfOpen(brackets *openBrackets) {
+	if len(brackets.open) > 0 {
+		notClosed := brackets.firstNotClosed()
+		panic(p.err(fmt.Sprintf("%v is not closed.", notClosed), notClosed))
+	}
+}
+
+// openBrackets follows the brackets of an assignment that is passed over.
+type openBrackets struct {
+	open      []*token // the brackets that are open
+	notClosed *token   // the first one that a bracket of another kind closed
+}
+
+// take follows the token: true if it is a bracket.
+func (b *openBrackets) take(t *token) bool {
+	switch {
+	case t.is("{") || t.is("(") || t.is("["):
+		b.open = append(b.open, t)
+	case t.is("}") || t.is(")") || t.is("]"):
+		if depth := len(b.open); depth > 0 {
+			if b.notClosed == nil && !closes(b.open[depth-1], t) {
+				b.notClosed = b.open[depth-1]
+			}
+			b.open = b.open[:depth-1]
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+// firstNotClosed gives the bracket to report, when some are open at the end of the text.
+func (b *openBrackets) firstNotClosed() *token {
+	if b.notClosed != nil {
+		return b.notClosed
+	}
+	return b.open[0]
+}
+
+// closes is true if the closing bracket is the one of the opening bracket.
+func closes(opening, closing *token) bool {
+	switch opening.text {
+	case "{":
+		return closing.is("}")
+	case "(":
+		return closing.is(")")
+	}
+	return closing.is("]")
 }
 
 // leftSideStart gives where the assignment with its "::=" at i starts: back over a parameter
@@ -1510,7 +1571,7 @@ func (p *parser) leftSideStart(i, ownAssignment int) int {
 	pos := k
 	if tokens[lineStart].firstOnLine && lineStart > ownAssignment {
 		pos = lineStart
-	} else if k > ownAssignment+1 && tokens[k].isTypeReference() && tokens[k-1].kind == tokenIdentifier {
+	} else if k > ownAssignment+1 && tokens[k].isTypeReference() && p.isLeftSideName(k-1, i) {
 		// Same line as the assignment passed over: "name Type ::=" or "Name ::=".
 		pos = k - 1
 	}
@@ -1520,6 +1581,17 @@ func (p *parser) leftSideStart(i, ownAssignment int) int {
 		pos = max(i-1, ownAssignment+1)
 	}
 	return pos
+}
+
+// isLeftSideName is true if the word at k, before the type or the class that comes before the
+// "::=" at i, is the name of that assignment and not the end of the one passed over: a value
+// reference, or the name of a set, which has "{" after its "::=".
+func (p *parser) isLeftSideName(k, i int) bool {
+	name := p.tokens[k]
+	if name.isValueReference() {
+		return true
+	}
+	return name.isTypeReference() && i+1 < len(p.tokens) && p.tokens[i+1].is("{")
 }
 
 // openingBrace gives the index of the "{" that opens the "}" at k, looking back as far as limit;

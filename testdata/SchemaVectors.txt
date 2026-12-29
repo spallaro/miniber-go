@@ -13152,13 +13152,92 @@ error: COMPONENTS OF nested more than 100 levels. (module M, line 1, column 3941
 # A class that is not understood for what is written inside it: skipped, and the module read on.
 > text
 | M DEFINITIONS ::= BEGIN N ::= CLASS { &a CLASS ::= INTEGER END
-error: Module M has no END. (module M, line 2, column 1)
+error: "{" is not closed. (module M, line 1, column 37)
 > text
 | M DEFINITIONS ::= BEGIN N ::= CLASS { &a CLASS { &b INTEGER } } T ::= BOOLEAN END
 diagnostics: 1
   Information object classes are not supported: skipped. (module M, line 1, column 25)
 module M oid=- tags=Explicit extensible=no
   type T ::= BOOLEAN | Boolean universal=Boolean
+# After an assignment that is skipped, the one that follows on the same line is read.
+> text
+| M DEFINITIONS ::= BEGIN T{X Y} ::= INTEGER U ::= BOOLEAN V ::= NULL END
+diagnostics: 1
+  Parameterized assignment T is not supported: skipped. (module M, line 1, column 25)
+module M oid=- tags=Explicit extensible=no
+  type U ::= BOOLEAN | Boolean universal=Boolean
+  type V ::= NULL | Null universal=Null
+> text
+| M DEFINITIONS ::= BEGIN T{X Y} ::= INTEGER U ::= BOOLEAN W ::= OCTET STRING END
+diagnostics: 1
+  Parameterized assignment T is not supported: skipped. (module M, line 1, column 25)
+module M oid=- tags=Explicit extensible=no
+  type U ::= BOOLEAN | Boolean universal=Boolean
+  type W ::= OCTET STRING | OctetString universal=OctetString
+> text
+| M DEFINITIONS ::= BEGIN T{X Y} ::= INTEGER v INTEGER ::= 5 U ::= INTEGER (v) END
+diagnostics: 1
+  Parameterized assignment T is not supported: skipped. (module M, line 1, column 25)
+module M oid=- tags=Explicit extensible=no
+  type U ::= INTEGER | Integer universal=Integer constraint=(v)
+  value v INTEGER ::= 5 | Integer number=5 oid=- elements=0
+> text
+| M DEFINITIONS ::= BEGIN C ::= CLASS { &id INTEGER UNIQUE } WITH SYNTAX { ID &id } T{X Y} ::= INTEGER S C ::= { { ID 1 } } END
+diagnostics: 1
+  Parameterized assignment T is not supported: skipped. (module M, line 1, column 83)
+module M oid=- tags=Explicit extensible=no
+  class C ::= CLASS { &id INTEGER UNIQUE } WITH SYNTAX { ID &id }
+    &id INTEGER UNIQUE | FixedTypeValue unique=yes optional=no default=no type=INTEGER typeField=- class=-
+    syntax ID &id
+  set S C ::= { { &id 1 } } | objects=1 extensible=no
+> text
+| M DEFINITIONS ::= BEGIN T{X Y} ::= INTEGER P INTEGER ::= { 1..10 } END
+diagnostics: 1
+  Parameterized assignment T is not supported: skipped. (module M, line 1, column 25)
+module M oid=- tags=Explicit extensible=no
+  type P ::= INTEGER | Integer universal=Integer constraint=(1..10)
+# A bracket that is not closed in an assignment that is skipped: the error says which one.
+> text
+| M DEFINITIONS ::= BEGIN
+| C ::= CLASS { &id INTEGER UNIQUE } WITH SYNTAX { ID ( &id }
+| T ::= INTEGER
+| END
+error: "(" is not closed. (module M, line 2, column 53)
+> text
+| M DEFINITIONS ::= BEGIN T{X ::= SEQUENCE { a INTEGER } END
+error: "{" is not closed. (module M, line 1, column 26)
+# An optional group that begins with a field is not there when the word after it comes next.
+> text
+| M DEFINITIONS ::= BEGIN C ::= CLASS { &id INTEGER UNIQUE, &Type OPTIONAL } WITH SYNTAX { [&Type] IDENTIFIED BY &id } o1 C ::= { IDENTIFIED BY 4 } o2 C ::= { BOOLEAN IDENTIFIED BY 5 } END
+diagnostics: 0
+module M oid=- tags=Explicit extensible=no
+  class C ::= CLASS { &id INTEGER UNIQUE, &Type OPTIONAL } WITH SYNTAX { [&Type] IDENTIFIED BY &id }
+    &id INTEGER UNIQUE | FixedTypeValue unique=yes optional=no default=no type=INTEGER typeField=- class=-
+    &Type OPTIONAL | Type unique=no optional=yes default=no type=- typeField=- class=-
+    syntax [&Type] IDENTIFIED BY &id
+  object o1 C ::= { &id 4 }
+  object o2 C ::= { &Type BOOLEAN, &id 5 }
+> text
+| M DEFINITIONS ::= BEGIN C ::= CLASS { &id INTEGER UNIQUE, &Type OPTIONAL } WITH SYNTAX { [ARG [&Type]] ID &id } o1 C ::= { ID 1 } o2 C ::= { ARG ID 2 } o3 C ::= { ARG BOOLEAN ID 3 } END
+diagnostics: 0
+module M oid=- tags=Explicit extensible=no
+  class C ::= CLASS { &id INTEGER UNIQUE, &Type OPTIONAL } WITH SYNTAX { [ARG [&Type]] ID &id }
+    &id INTEGER UNIQUE | FixedTypeValue unique=yes optional=no default=no type=INTEGER typeField=- class=-
+    &Type OPTIONAL | Type unique=no optional=yes default=no type=- typeField=- class=-
+    syntax [ARG [&Type]] ID &id
+  object o1 C ::= { &id 1 }
+  object o2 C ::= { &id 2 }
+  object o3 C ::= { &Type BOOLEAN, &id 3 }
+> text
+| M DEFINITIONS ::= BEGIN C ::= CLASS { &id INTEGER UNIQUE, &Type OPTIONAL } WITH SYNTAX { ID &id [&Type] } o1 C ::= { ID 1 } o2 C ::= { ID 2 BOOLEAN } END
+diagnostics: 0
+module M oid=- tags=Explicit extensible=no
+  class C ::= CLASS { &id INTEGER UNIQUE, &Type OPTIONAL } WITH SYNTAX { ID &id [&Type] }
+    &id INTEGER UNIQUE | FixedTypeValue unique=yes optional=no default=no type=INTEGER typeField=- class=-
+    &Type OPTIONAL | Type unique=no optional=yes default=no type=- typeField=- class=-
+    syntax ID &id [&Type]
+  object o1 C ::= { &id 1 }
+  object o2 C ::= { &id 2, &Type BOOLEAN }
 # The limits of a call hold in the contents of a string, read again as a value: the levels go on
 # from the string, the nodes count with those of the call.
 > text
