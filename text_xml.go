@@ -541,7 +541,8 @@ func characterReferenceCode(name string) int {
 	code := 0
 	for i := 0; i < len(digits) && code >= 0; i++ {
 		digit, ok := tryNumber(digits[i:i+1], numberBase)
-		if !ok {
+		if !ok || code > maxCodePoint {
+			// Beyond the last character already: more digits would only go around the int.
 			code = -1
 		} else {
 			code = code*numberBase + digit
@@ -552,6 +553,9 @@ func characterReferenceCode(name string) int {
 	}
 	return code
 }
+
+// maxCodePoint is the last code of a character.
+const maxCodePoint = 0x10ffff
 
 // isXMLCharacter reports a code XML allows as a character (XML 2.2).
 func isXMLCharacter(code int) bool {

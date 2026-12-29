@@ -277,9 +277,9 @@ func TestErrorsOfBuildingAreKept(t *testing.T) {
 		"unused bits without octets":           NewBits(nil, 3),
 		"a UTCTime of another century":         NewUTCTime(time.Date(2050, 1, 1, 0, 0, 0, 0, time.UTC)),
 		"a negative tag number":                NewNode(ContextTag(-1), nil),
-		"a tag number too large":               NewNode(ContextTag(NoNodeLimit+1), nil),
+		"a tag number too large":               NewNode(ContextTag(beyondTheLimit()), nil),
 		"a constructed node, negative number":  NewConstructed(ContextTag(-1), NewNull()),
-		"a constructed node, number too large": NewConstructed(ContextTag(NoNodeLimit+1), NewNull()),
+		"a constructed node, number too large": NewConstructed(ContextTag(beyondTheLimit()), NewNull()),
 		"a nil INTEGER":                        NewInteger(nil),
 		"a nil inner node":                     NewSequence(NewNull(), nil),
 	} {
@@ -504,18 +504,22 @@ func TestLazyErrorsAreGivenToManyGoroutines(t *testing.T) {
 }
 
 func TestTagNumbersThatAreRefused(t *testing.T) {
-	const negative, tooLarge = "Tag number can't be negative.", "Tag number too large."
+	const negative = "Tag number can't be negative."
+	tooLarge := "Tag number too large."
+	if beyondTheLimit() < 0 {
+		tooLarge = negative // an int of 32 bits
+	}
 	for _, c := range []struct {
 		name string
 		node *Node
 		want string
 	}{
 		{"NewNode, negative", NewNode(ContextTag(-1), nil), negative},
-		{"NewNode, too large", NewNode(ContextTag(NoNodeLimit+1), nil), tooLarge},
+		{"NewNode, too large", NewNode(ContextTag(beyondTheLimit()), nil), tooLarge},
 		{"NewConstructed, negative", NewConstructed(ApplicationTag(-1), NewNull()), negative},
-		{"NewConstructed, too large", NewConstructed(ApplicationTag(NoNodeLimit+1), NewNull()), tooLarge},
+		{"NewConstructed, too large", NewConstructed(ApplicationTag(beyondTheLimit()), NewNull()), tooLarge},
 		{"Implicit, negative", NewInt(1).Implicit(ContextTag(-1)), negative},
-		{"Implicit, too large", NewInt(1).Implicit(ContextTag(NoNodeLimit + 1)), tooLarge},
+		{"Implicit, too large", NewInt(1).Implicit(ContextTag(beyondTheLimit())), tooLarge},
 	} {
 		var value *ValueError
 		if err := c.node.Err(); !errors.As(err, &value) || err.Error() != c.want {
@@ -540,4 +544,11 @@ func TestFirstSubidentifierOfMoreThan64Bits(t *testing.T) {
 func TestRealWithAnExponentOfNoOctets(t *testing.T) {
 	_, err := NewNode(UniversalTag(TypeReal), []byte{0x83, 0x00, 0x01}).ReadReal()
 	parseFails(t, err, "REAL exponent of no octets")
+}
+
+// beyondTheLimit gives a tag number beyond the largest one. Where an int has 32 bits there is
+// none: the sum goes around, to a negative number, which is refused as well.
+func beyondTheLimit() int {
+	number := NoNodeLimit
+	return number + 1
 }

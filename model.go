@@ -700,7 +700,14 @@ func (t *Type) writeTag(text *strings.Builder) {
 
 // writeComponents writes a SEQUENCE, a SET or a CHOICE with its components.
 func (t *Type) writeComponents(text *strings.Builder) {
-	text.WriteString(map[TypeKind]string{KindSequence: "SEQUENCE", KindSet: "SET", KindChoice: "CHOICE"}[t.Kind])
+	switch t.Kind {
+	case KindSequence:
+		text.WriteString("SEQUENCE")
+	case KindSet:
+		text.WriteString("SET")
+	case KindChoice:
+		text.WriteString("CHOICE")
+	}
 	text.WriteString(" { " + joinStrings(t.Components, ", "))
 	if t.IsExtensible {
 		if len(t.Components) > 0 {

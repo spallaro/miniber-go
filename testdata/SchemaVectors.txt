@@ -11815,6 +11815,10 @@ error: Invalid XML
 error: Invalid XML
 > xml none S <S>&nbsp;</S>
 error: Invalid XML
+> xml none S <S>&#18446744073709551681;</S>
+error: Invalid XML
+> xml none S <S>&#x10000000000000041;</S>
+error: Invalid XML
 > xml none S <S>&#0;</S>
 error: Invalid XML
 > xml none S <!DOCTYPE S [<!ENTITY x "y">]><S>&x;</S>
