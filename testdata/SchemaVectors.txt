@@ -1,5 +1,5 @@
 # ASN.1 modules to read and data to decode with them, each followed by what the library makes of it.
-# The .NET library (SchemaVectorTests.cs) and the JavaScript one (MiniBer.Js) are both tested on this file.
+# The .NET library (SchemaVectorTests.cs) and the JavaScript one (miniber-js) are both tested on this file.
 # Lines that begin with "> " are the cases, those with "| " the module of a "> text" case; the others
 # are results, written by the .NET tests when they run with MINIBER_WRITE_SCHEMA_VECTORS set to the
 # path of this file.

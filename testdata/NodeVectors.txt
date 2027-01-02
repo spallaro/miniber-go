@@ -1,5 +1,5 @@
 # Data to decode and nodes to build, each followed by what the library makes of it.
-# The .NET library (NodeVectorTests.cs) and the JavaScript one (MiniBer.Js) are both tested on this file.
+# The .NET library (NodeVectorTests.cs) and the JavaScript one (miniber-js) are both tested on this file.
 # Lines that begin with "> " are the cases; the others are results, written by the .NET tests
 # when they run with MINIBER_WRITE_VECTORS set to the path of this file.
 #
